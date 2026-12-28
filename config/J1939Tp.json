@@ -1,0 +1,8 @@
+{
+  "Class": "J1939Tp",
+  "MainFunctionPeriod": 10,
+  "LinkLayerDataLength": 8,
+  "UsePostBuildConfig": false,
+  "RxChannels": [],
+  "TxChannels": []
+}

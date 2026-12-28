@@ -1,0 +1,1264 @@
+diff -ruN a/bridge.py b/bridge.py
+--- a/bridge.py	2026-12-25 14:21:47.203221603 +1100
++++ b/bridge.py	2026-12-25 17:04:36.829621891 +1100
+@@ -17,6 +17,136 @@
+ # Time one frame occupies the simulated bus, about an 8-byte frame at 500 kbit/s.
+ CAN_FRAME_TIME_US = 250
+ 
++LIN_SYNC = 0x55
++LIN_MASTER_REQUEST = 0x3C
++LIN_SLAVE_RESPONSE = 0x3D
++
++def lin_checksum(data):
++    total = 0
++    for value in data:
++        total += value
++        if total > 0xFF:
++            total -= 0xFF
++    return ~total & 0xFF
++
++class LinSlave(object):
++    """The node with NAD 5 on lin1: LIN transport protocol and a few UDS services.
++
++    Renode's UART has no break, so a frame starts at the sync byte. Everything runs on the CPU thread
++    from the UART transmit callback, which makes it safe to write to the UART's receive FIFO.
++    """
++    WAIT_SYNC, WAIT_PID, WAIT_DATA = range(3)
++    PENDING_ROUTINE = [0x31, 0x01, 0xFF, 0x00]
++    PENDING_POLLS = 4
++
++    def __init__(self, usart, publish):
++        self.usart = usart
++        self.publish = publish
++        self.nad = 5        # the NAD this node listens to
++        self.reply_nad = 5  # the NAD it puts into its responses
++        self.state = self.WAIT_SYNC
++        self.data = []
++        self.request = []
++        self.request_size = 0
++        self.sequence = 0
++        self.responses = []
++        self.pending_polls = 0
++        self.stored = [0x5A] * 8
++        usart.CharReceived += self.on_byte
++
++    def on_byte(self, value):
++        value = int(value)
++        if self.state == self.WAIT_SYNC:
++            if value == LIN_SYNC:
++                self.state = self.WAIT_PID
++        elif self.state == self.WAIT_PID:
++            self.state = self.WAIT_SYNC
++            if value & 0x3F == LIN_MASTER_REQUEST:
++                self.data = []
++                self.state = self.WAIT_DATA
++            elif value & 0x3F == LIN_SLAVE_RESPONSE:
++                self.respond()
++        else:
++            self.data.append(value)
++            if len(self.data) == 9:
++                self.state = self.WAIT_SYNC
++                if lin_checksum(self.data[:8]) == self.data[8]:
++                    self.publish("lin1", LIN_MASTER_REQUEST, self.data[:8])
++                    self.receive(self.data[:8])
++
++    def respond(self):
++        if self.pending_polls:
++            self.pending_polls -= 1
++            if not self.pending_polls:
++                self.send_sdu([0x71] + self.PENDING_ROUTINE[1:])
++        if not self.responses:
++            self.publish("lin1", LIN_SLAVE_RESPONSE, [])
++            return
++        frame = self.responses.pop(0)
++        for value in frame + [lin_checksum(frame)]:
++            self.usart.WriteChar(Byte(value))
++        self.publish("lin1", LIN_SLAVE_RESPONSE, frame)
++
++    def receive(self, frame):
++        if frame[0] != self.nad:
++            return
++        kind = frame[1] >> 4
++        if kind == 0:
++            self.request = frame[2:2 + (frame[1] & 15)]
++            self.request_size = len(self.request)
++        elif kind == 1:
++            self.request_size = ((frame[1] & 15) << 8) | frame[2]
++            self.request = frame[3:8]
++            self.sequence = 1
++            return
++        elif kind == 2 and (frame[1] & 15) == self.sequence % 16 and self.request_size:
++            self.sequence += 1
++            self.request += frame[2:8]
++            if len(self.request) < self.request_size:
++                return
++            self.request = self.request[:self.request_size]
++        else:
++            self.request_size = 0
++            return
++        self.request_size = 0
++        self.serve(self.request)
++
++    def serve(self, request):
++        sid = request[0]
++        did = request[1:3]
++        if sid == 0x3E and len(request) == 2:
++            if request[1] & 0x80 == 0:
++                self.send_sdu([0x7E, request[1]])
++        elif sid == 0x10 and len(request) == 2 and request[1] in (1, 2, 3):
++            self.send_sdu([0x50, request[1], 0x00, 0x32, 0x01, 0xF4])
++        elif sid == 0x22 and did == [0xF1, 0x90]:
++            self.send_sdu([0x62] + did + [ord(c) for c in "LIN-SLAVE-NAD-05"])
++        elif sid == 0x22 and did == [0xF1, 0x98]:
++            self.send_sdu([0x62] + did + self.stored)
++        elif sid == 0x2E and did == [0xF1, 0x98] and len(request) > 3:
++            self.stored = request[3:]
++            self.send_sdu([0x6E] + did)
++        elif request == self.PENDING_ROUTINE:
++            self.send_sdu([0x7F, sid, 0x78])
++            self.pending_polls = self.PENDING_POLLS
++        else:
++            self.send_sdu([0x7F, sid, 0x11])
++
++    def send_sdu(self, sdu):
++        nad = self.reply_nad
++        if len(sdu) <= 6:
++            self.responses.append(self.pad([nad, len(sdu)] + sdu))
++            return
++        self.responses.append([nad, 0x10 | (len(sdu) >> 8), len(sdu) & 0xFF] + sdu[:5])
++        sequence = 1
++        for offset in range(5, len(sdu), 6):
++            self.responses.append(self.pad([nad, 0x20 | (sequence % 16)] + sdu[offset:offset + 6]))
++            sequence += 1
++
++    @staticmethod
++    def pad(frame):
++        return frame + [0xFF] * (8 - len(frame))
++
+ def start_nvm(path):
+     """fsmcBank1 is RAM in Renode, so mirror the simulated NV memory to a file on the host."""
+     bus = monitor.Machine.SystemBus
+@@ -67,14 +197,17 @@
+ 
+ def mc_startBridge(nvm_path):
+     port = int(os.environ.get("STM_AUTOSAR_BRIDGE_PORT", "29537"))
+-    controllers = dict((name, monitor.Machine["sysbus." + name]) for name in ("can1", "can2"))
+-    clients = {"can1": set(), "can2": set()}
++    controllers = dict((name, monitor.Machine["sysbus." + name]) for name in ("can1", "can2", "can3"))
++    clients = {"can1": set(), "can2": set(), "can3": set(), "lin1": set()}
+     lock = threading.RLock()
+     flush_nvm = start_nvm(os.environ.get("STM_AUTOSAR_NVM_FILE", str(nvm_path)))
+ 
+     def publish(bus, frame, sender=None):
+-        data = "".join("%02X" % b for b in frame.Data)
+-        line = "< frame %X %.6f %s >" % (frame.Id, time.time(), data)
++        publish_bytes(bus, frame.Id, frame.Data, sender)
++
++    def publish_bytes(bus, ident, payload, sender=None):
++        data = "".join("%02X" % b for b in payload)
++        line = "< frame %X %.6f %s >" % (ident, time.time(), data)
+         with lock:
+             for peer in list(clients[bus]):
+                 if peer is sender:
+@@ -90,42 +223,45 @@
+                     clients[bus].discard(peer)
+ 
+     # NV memory reaches the disk before the frame reporting it is seen by any tester.
+-    def can1_tx(frame):
+-        flush_nvm()
+-        publish("can1", frame)
+-
+-    def can2_tx(frame):
+-        flush_nvm()
+-        publish("can2", frame)
++    def watch_tx(bus):
++        def sent(frame):
++            flush_nvm()
++            publish(bus, frame)
++        controllers[bus].FrameSent += sent
+ 
+-    controllers["can1"].FrameSent += can1_tx
+-    controllers["can2"].FrameSent += can2_tx
++    for name in controllers:
++        watch_tx(name)
++
++    lin_slave = LinSlave(monitor.Machine["sysbus.usart2"], publish_bytes)
+ 
+     # STMCAN's RX FIFO is not thread safe and holds three frames, so frames from the sockets must not
+     # be handed over directly: they enter the controller one at a time, from the machine's own time.
+-    incoming = {"can1": deque(), "can2": deque()}
+-    delivering = {"can1": False, "can2": False}
++    incoming = dict((name, deque()) for name in controllers)
++    delivering = dict((name, False) for name in controllers)
+     incoming_lock = threading.Lock()
+ 
+     def schedule_delivery(bus):
+         action = Action[TimeInterval](lambda _: deliver(bus))
+         monitor.Machine.ScheduleAction(TimeInterval.FromMicroseconds(CAN_FRAME_TIME_US), action)
+ 
++    # The clock source holds its lock while it runs deliver() and takes it again in ScheduleAction, so
++    # ScheduleAction must never be called with incoming_lock held.
+     def deliver(bus):
+         with incoming_lock:
+             frame, sender = incoming[bus].popleft()
+-            delivering[bus] = len(incoming[bus]) > 0
+-            if delivering[bus]:
+-                schedule_delivery(bus)
++            delivering[bus] = more = len(incoming[bus]) > 0
++        if more:
++            schedule_delivery(bus)
+         publish(bus, frame, sender)
+         controllers[bus].OnFrameReceived(frame)
+ 
+     def receive(bus, frame, sender):
+         with incoming_lock:
+             incoming[bus].append((frame, sender))
+-            if not delivering[bus]:
+-                delivering[bus] = True
+-                schedule_delivery(bus)
++            idle = not delivering[bus]
++            delivering[bus] = True
++        if idle:
++            schedule_delivery(bus)
+ 
+     def serve(peer):
+         bus = None
+@@ -141,14 +277,18 @@
+                 while ">" in pending:
+                     item, pending = pending.split(">", 1)
+                     fields = item.strip().lstrip("<").split()
+-                    if fields[:1] == ["open"] and fields[1:] in (["can1"], ["can2"]):
++                    if fields[:1] == ["open"] and len(fields) == 2 and fields[1] in clients:
+                         bus = fields[1]
+                         peer.sendall("< ok >")
+                     elif fields == ["rawmode"] and bus:
+                         peer.sendall("< ok >")
+                         with lock:
+                             clients[bus].add(peer)
+-                    elif fields[:1] == ["send"] and bus:
++                    elif fields[:1] == ["linslave"] and len(fields) == 3:
++                        # Test hook: the NAD the slave listens to and the one it responds with.
++                        lin_slave.nad, lin_slave.reply_nad = int(fields[1]), int(fields[2])
++                        peer.sendall("< ok >")
++                    elif fields[:1] == ["send"] and bus in controllers:
+                         ident = int(fields[1], 16)
+                         size = int(fields[2])
+                         data = [int(x, 16) for x in fields[3:]]
+diff -ruN a/config/CanIf.json b/config/CanIf.json
+--- a/config/CanIf.json	2026-12-25 13:15:00.221640513 +1100
++++ b/config/CanIf.json	2026-12-25 16:27:53.081520944 +1100
+@@ -64,6 +64,23 @@
+           "Up": "CanTp"
+         }
+       ]
++    },
++    {
++      "Name": "LinGw",
++      "RxPdus": [
++        {
++          "Name": "LINGW_RX",
++          "Id": "0x501",
++          "Up": "CanTp"
++        }
++      ],
++      "TxPdus": [
++        {
++          "Name": "LINGW_TX",
++          "Id": "0x509",
++          "Up": "CanTp"
++        }
++      ]
+     }
+   ],
+   "UseRxCallout": true
+diff -ruN a/config/CanSM.json b/config/CanSM.json
+--- a/config/CanSM.json	2026-12-25 12:59:13.818382418 +1100
++++ b/config/CanSM.json	2026-12-25 16:27:53.081740897 +1100
+@@ -16,6 +16,14 @@
+       "BorTimeTxEnsured": 1000,
+       "TxRecoveryTime": 100,
+       "BorCounterL1ToL2": 5
++    },
++    {
++      "Name": "CANSM2",
++      "BorTimeL1": 1000,
++      "BorTimeL2": 5000,
++      "BorTimeTxEnsured": 1000,
++      "TxRecoveryTime": 100,
++      "BorCounterL1ToL2": 5
+     }
+   ]
+ }
+diff -ruN a/config/CanTp.json b/config/CanTp.json
+--- a/config/CanTp.json	2026-12-25 13:15:00.221554294 +1100
++++ b/config/CanTp.json	2026-12-25 16:27:53.081618946 +1100
+@@ -23,6 +23,11 @@
+     {
+       "Name": "P2A",
+       "ComType": "FUNCTIONAL"
++    },
++    {
++      "Name": "LINGW",
++      "STmin": 0,
++      "BS": 8
+     }
+   ],
+   "UseTxConfirmation": true
+diff -ruN a/config/ComM.json b/config/ComM.json
+--- a/config/ComM.json	2026-12-25 12:59:13.817147690 +1100
++++ b/config/ComM.json	2026-12-25 16:27:53.081851159 +1100
+@@ -12,6 +12,12 @@
+       "Type": "CAN",
+       "Variant": "LIGHT",
+       "IpduGroupIds": []
++    },
++    {
++      "Name": "CAN2",
++      "Type": "CAN",
++      "Variant": "LIGHT",
++      "IpduGroupIds": []
+     }
+   ],
+   "Users": [
+@@ -19,7 +25,8 @@
+       "Name": "User0",
+       "Chanels": [
+         "CAN0",
+-        "CAN1"
++        "CAN1",
++        "CAN2"
+       ]
+     }
+   ]
+diff -ruN a/config/LinIf.json b/config/LinIf.json
+--- a/config/LinIf.json	2026-12-25 12:59:13.817534011 +1100
++++ b/config/LinIf.json	2026-12-25 16:27:53.035042924 +1100
+@@ -2,5 +2,43 @@
+   "Class": "LinIf",
+   "MainFunctionPeriod": 10,
+   "SchedMode": "POLLING",
+-  "Networks": []
++  "ProcessParity": true,
++  "Networks": [
++    {
++      "Name": "LIN1",
++      "Me": "STM32",
++      "Mode": "master",
++      "Timeout": 100,
++      "TxPdus": [
++        {
++          "Name": "LIN1_UDS_REQ_TX",
++          "Id": "0x3c",
++          "Type": "DIAG_MRF",
++          "Checksum": "classic",
++          "Dlc": 8,
++          "Up": "LinTp"
++        }
++      ],
++      "RxPdus": [
++        {
++          "Name": "LIN1_UDS_RESP_RX",
++          "Id": "0x3d",
++          "Type": "DIAG_SRF",
++          "Checksum": "classic",
++          "Dlc": 8,
++          "Up": "LinTp"
++        }
++      ],
++      "ScheduleTables": [
++        {
++          "Name": "UDS_REQ",
++          "Tables": [{ "Name": "LIN1_UDS_REQ_TX", "Delay": "20" }]
++        },
++        {
++          "Name": "UDS_RESP",
++          "Tables": [{ "Name": "LIN1_UDS_RESP_RX", "Delay": "20" }]
++        }
++      ]
++    }
++  ]
+ }
+diff -ruN a/config/LinTp.json b/config/LinTp.json
+--- a/config/LinTp.json	2026-12-25 12:59:13.818671938 +1100
++++ b/config/LinTp.json	2026-12-25 16:27:53.036920864 +1100
+@@ -2,5 +2,17 @@
+   "Class": "LinTp",
+   "MainFunctionPeriod": 10,
+   "LinkLayerDataLength": 8,
+-  "Channels": []
++  "GwUserHook": true,
++  "Channels": [
++    {
++      "Name": "LINGW",
++      "GateWay": true,
++      "N_TA": 5,
++      "STmin": 0,
++      "Padding": 255,
++      "N_As": 1000,
++      "N_Bs": 1000,
++      "N_Cr": 1000
++    }
++  ]
+ }
+diff -ruN a/config/PduR.json b/config/PduR.json
+--- a/config/PduR.json	2026-12-25 13:15:00.175621594 +1100
++++ b/config/PduR.json	2026-12-25 16:27:53.081683095 +1100
+@@ -31,6 +31,18 @@
+       "Name": "P2A_TX",
+       "From": "Dcm",
+       "To": "CanTp"
++    },
++    {
++      "Name": "LINGW_RX",
++      "From": "CanTp",
++      "To": "LinTp",
++      "DestBufferSize": 1024
++    },
++    {
++      "Name": "LINGW_TX",
++      "From": "LinTp",
++      "To": "CanTp",
++      "DestBufferSize": 1024
+     }
+   ]
+ }
+diff -ruN a/config/README.md b/config/README.md
+--- a/config/README.md	2026-12-25 13:22:34.924896536 +1100
++++ b/config/README.md	2026-12-25 16:39:08.801629731 +1100
+@@ -23,6 +23,27 @@
+ 
+ SecurityAccess is not configured, so these services are not access protected.
+ 
++## can3 to lin1 gateway
++
++UDS requests on `0x501` on can3 are forwarded to the LIN slave with NAD 5 on lin1
++and its responses come back on `0x509` (also the ID of the gateway's flow control).
++Requests and responses can have up to 1024 bytes.
++
++| Schedule table | Frame | Used |
++| --- | --- | --- |
++| `UDS_REQ` | `0x3C`, master request | from a complete request on can3 until its last frame is on LIN |
++| `UDS_RESP` | `0x3D`, slave response | afterwards, until the next request |
++
++No schedule runs before the first request. The gateway sends no response-pending of
++its own, so a tester has to allow for the LIN time: 20 ms per frame of 6 data bytes,
++in each direction. `src/LinGw.c` does the switching and `src/Lin_Stm32.c` is the LIN
++driver on USART2 at 19200 baud.
++
++Simulation only: the STM32F407 has no third CAN controller, so `sim.resc` adds one at
++the address of CAN3 on the STM32F413. The slave is simulated in `bridge.py`, and
++`bridge.py` also shows lin1 as a bus, with an empty `0x3D` frame for a poll that nobody
++answers. Renode's UART has no LIN break, so frames start at the sync byte there.
++
+ The CSM AES key is a public test vector used only to initialize the crypto
+ primitive. It is not a secret and must never be reused in production. The
+ SecOC freshness provider is likewise a dummy simulation value and is not
+diff -ruN a/sim.resc b/sim.resc
+--- a/sim.resc	2026-12-25 13:28:44.452562347 +1100
++++ b/sim.resc	2026-12-25 16:27:53.090462747 +1100
+@@ -1,5 +1,7 @@
+ mach create "STM32F407"
+ machine LoadPlatformDescription @platforms/cpus/stm32f4.repl
++machine LoadPlatformDescriptionFromString "can3: CAN.STMCAN @ sysbus <0x40003400, +0x400>"
++logLevel 3 sysbus.usart2
+ macro reset
+ """
+     sysbus LoadELF $ORIGIN/build/reverse.elf
+diff -ruN a/src/Board.c b/src/Board.c
+--- a/src/Board.c	2026-12-25 12:59:13.820601896 +1100
++++ b/src/Board.c	2026-12-25 16:27:53.090233893 +1100
+@@ -6,9 +6,6 @@
+ #include "CanSM_CanIf.h"
+ #include "Dcm.h"
+ #include "Fee.h"
+-#include "Lin.h"
+-#include "LinIf.h"
+-#include "Lin_Priv.h"
+ #include "Std_Timer.h"
+ #include "FreeRTOS.h"
+ #include "task.h"
+@@ -16,11 +13,12 @@
+ static volatile uint32_t *gpio(uint8_t port) {
+     return (volatile uint32_t *)(0x40020000u + port * 0x400u);
+ }
+-/* PB8/PB9 = CAN1, PB12/PB13 = CAN2, PD12 = status LED. */
++/* PB8/PB9 = CAN1, PB12/PB13 = CAN2, PD12 = status LED, PA2/PA3 = USART2 (lin1). */
+ static const Port_PortPinConfigType pins[] = {
+     {.port=1,.pin=8,.pinMode=2,.mode=9}, {.port=1,.pin=9,.pinMode=2,.mode=9},
+     {.port=1,.pin=12,.pinMode=2,.mode=9}, {.port=1,.pin=13,.pinMode=2,.mode=9},
+-    {.port=3,.pin=12,.pinMode=1}
++    {.port=3,.pin=12,.pinMode=1},
++    {.port=0,.pin=2,.pinMode=2,.mode=7}, {.port=0,.pin=3,.pinMode=2,.mode=7}
+ };
+ const Port_ConfigType Port_Config = {pins,ARRAY_SIZE(pins)};
+ void PortAc_PinInit(Port_PinType id, const Port_PortPinConfigType *p) {
+@@ -43,26 +41,19 @@
+     (void)id;
+     return (gpio(p->port)[4] >> p->pin) & 1;
+ }
+-static CanTrcv_TrcvModeType transceivers[2] = {
+-    CANTRCV_TRCVMODE_SLEEP, CANTRCV_TRCVMODE_SLEEP
++static CanTrcv_TrcvModeType transceivers[3] = {
++    CANTRCV_TRCVMODE_SLEEP, CANTRCV_TRCVMODE_SLEEP, CANTRCV_TRCVMODE_SLEEP
+ };
+ Std_ReturnType CanIf_SetTrcvMode(uint8_t id, CanTrcv_TrcvModeType next) {
+-    if (id>=2 || next>CANTRCV_TRCVMODE_NORMAL) return E_NOT_OK;
++    if (id>=ARRAY_SIZE(transceivers) || next>CANTRCV_TRCVMODE_NORMAL) return E_NOT_OK;
+     transceivers[id]=next;
+     CanSM_TransceiverModeIndication(id,next);
+     return E_OK;
+ }
+ Std_ReturnType CanIf_GetTrcvMode(uint8_t id, CanTrcv_TrcvModeType *value) {
+-    if (id>=2 || !value) return E_NOT_OK;
++    if (id>=ARRAY_SIZE(transceivers) || !value) return E_NOT_OK;
+     *value=transceivers[id]; return E_OK;
+ }
+-const Lin_ConfigType Lin_Config = {0}; /* No LIN channels assigned on this ECU. */
+-void Lin_MainFunction(void) {
+-    for (unsigned i=0; i<Lin_Config.numOfChannels; ++i) Lin_MainFunction_Write(i);
+-}
+-void Lin_MainFunction_Read(void) {
+-    for (unsigned i=0; i<Lin_Config.numOfChannels; ++i) LinIf_MainFunction_Read();
+-}
+ volatile Dcm_SesCtrlType diagnosticSession = DCM_DEFAULT_SESSION;
+ void Dcm_SessionChangeIndication(Dcm_SesCtrlType old, Dcm_SesCtrlType next, boolean timeout) {
+     (void)old; (void)timeout; diagnosticSession=next;
+diff -ruN a/src/Can_Stm32.c b/src/Can_Stm32.c
+--- a/src/Can_Stm32.c	2026-12-25 13:15:20.772335721 +1100
++++ b/src/Can_Stm32.c	2026-12-25 16:30:36.438223702 +1100
+@@ -4,17 +4,25 @@
+ #include <string.h>
+ #include "Can_IOCommon.h"
+ 
+-static volatile Can_CtrlNSts *const ctrl[] = {CAN1_CtrlSts, CAN2_CtrlSts};
+-static volatile Can_TxMbx *const tx[] = {CAN1_TxMbx0, CAN2_TxMbx0};
+-static volatile Can_RxMbx *const rx[] = {CAN1_RxMbx0, CAN2_RxMbx0};
+-static Can_ControllerStateType mode[2];
+-static PduIdType handle[2];
+-static bool pending[2];
++/* Renode only: the STM32F407 has two controllers. The third one is added by sim.resc at the address
++ * CAN3 has on the STM32F413, with the same register layout as CAN1. */
++#define CAN_CONTROLLERS 3u
++#define CAN3_BASE 0x40003400u
++#define CAN3_REGS(type, can1Regs) \
++    ((volatile type *)(CAN3_BASE + ((uintptr_t)(can1Regs) - (uintptr_t)CAN1_CtrlSts)))
++
++static volatile Can_CtrlNSts *const ctrl[] = {CAN1_CtrlSts, CAN2_CtrlSts,
++                                              CAN3_REGS(Can_CtrlNSts, CAN1_CtrlSts)};
++static volatile Can_TxMbx *const tx[] = {CAN1_TxMbx0, CAN2_TxMbx0, CAN3_REGS(Can_TxMbx, CAN1_TxMbx0)};
++static volatile Can_RxMbx *const rx[] = {CAN1_RxMbx0, CAN2_RxMbx0, CAN3_REGS(Can_RxMbx, CAN1_RxMbx0)};
++static Can_ControllerStateType mode[CAN_CONTROLLERS];
++static PduIdType handle[CAN_CONTROLLERS];
++static bool pending[CAN_CONTROLLERS];
+ 
+ void Can_Init(const Can_ConfigType *config) {
+     (void)config;
+     *(volatile uint32_t *)0x40023840 |= 3u << 25;
+-    for (unsigned i=0; i<2; ++i) {
++    for (unsigned i=0; i<CAN_CONTROLLERS; ++i) {
+         ctrl[i]->ulMCReg.val = 1;
+         while (!(ctrl[i]->ulMSReg.val & 1)) {}
+         ctrl[i]->ulBTReg.val = (12u << 16) | (1u << 20) | 1u;
+@@ -31,9 +39,17 @@
+     f->ulFReg[0][1] = f->ulFReg[1][1] = f->ulFReg[2][1] = f->ulFReg[14][1] = 0xfffffffe;
+     f->ulFA1Reg = 7u | (1u << 14);
+     f->ulFMReg.val = 14u << 8;
++    /* CAN3 has filter banks of its own; banks below the start bank in FMR belong to the controller. */
++    f = CAN3_REGS(Can_Filter, CAN_ReceiveRule);
++    f->ulFMReg.val = (14u << 8) | 1;
++    f->ulFS1Reg = 1u;
++    f->ulFReg[0][0] = 0x501u << 21;
++    f->ulFReg[0][1] = 0xfffffffe;
++    f->ulFA1Reg = 1u;
++    f->ulFMReg.val = 14u << 8;
+ }
+ Std_ReturnType Can_SetControllerMode(uint8_t i, Can_ControllerStateType next) {
+-    if (i >= 2 || (next != CAN_CS_STARTED && next != CAN_CS_STOPPED && next != CAN_CS_SLEEP)) return E_NOT_OK;
++    if (i >= CAN_CONTROLLERS || (next != CAN_CS_STARTED && next != CAN_CS_STOPPED && next != CAN_CS_SLEEP)) return E_NOT_OK;
+     ctrl[i]->ulMCReg.val = next == CAN_CS_STARTED ? 0u : next == CAN_CS_STOPPED ? 1u : 2u;
+     while ((ctrl[i]->ulMSReg.val & 1u) != (next == CAN_CS_STOPPED)) {}
+     mode[i] = next;
+@@ -41,12 +57,12 @@
+     return E_OK;
+ }
+ Std_ReturnType Can_GetControllerMode(uint8_t i, Can_ControllerStateType *result) {
+-    if (i >= 2 || !result) return E_NOT_OK;
++    if (i >= CAN_CONTROLLERS || !result) return E_NOT_OK;
+     *result = mode[i];
+     return E_OK;
+ }
+ Std_ReturnType Can_Write(Can_HwHandleType i, const Can_PduType *p) {
+-    if (i >= 2 || mode[i] != CAN_CS_STARTED || !p || p->length > 8) return E_NOT_OK;
++    if (i >= CAN_CONTROLLERS || mode[i] != CAN_CS_STARTED || !p || p->length > 8) return E_NOT_OK;
+     if (pending[i] || !(ctrl[i]->ulTSReg.val & (1u << 26))) return E_BUSY;
+     uint32_t words[2] = {0};
+     memcpy(words, p->sdu, p->length);
+@@ -59,7 +75,7 @@
+     return E_OK;
+ }
+ void Can_MainFunction_Write(void) {
+-    for (unsigned i=0; i<2; ++i) {
++    for (unsigned i=0; i<CAN_CONTROLLERS; ++i) {
+         uint32_t status = ctrl[i]->ulTSReg.val;
+         if (pending[i] && (status & 1)) {
+             ctrl[i]->ulTSReg.val = 1;
+@@ -69,7 +85,7 @@
+     }
+ }
+ void Can_MainFunction_Read(void) {
+-    for (unsigned i=0; i<2; ++i) {
++    for (unsigned i=0; i<CAN_CONTROLLERS; ++i) {
+         if (mode[i] != CAN_CS_STARTED || !(ctrl[i]->ulRF0Reg.val & 3)) continue;
+         uint32_t reg = rx[i]->ulRXIDReg.val;
+         uint32_t words[] = {rx[i]->ulRXDATALReg.val, rx[i]->ulRXDATAHReg.val};
+@@ -84,7 +100,7 @@
+ }
+ 
+ void CanIf_ControllerModeIndication(uint8_t i, Can_ControllerStateType state) {
+-    if (i < 2) mode[i] = state;
++    if (i < CAN_CONTROLLERS) mode[i] = state;
+ #ifdef USE_CANSM
+     CanSM_ControllerModeIndication(i, state);
+ #endif
+@@ -97,5 +113,6 @@
+     if (hw->ControllerId == 0 && hw->CanId == 0x7E0 && type <= 3) return E_OK;
+     if (hw->ControllerId == 0 && hw->CanId == 0x7DF && type == 0) return E_OK; /* functional: SF only */
+     if (hw->ControllerId == 1 && hw->CanId == 0x80000809 && type == 3) return E_OK;
++    if (hw->ControllerId == 2 && hw->CanId == 0x501 && type <= 3) return E_OK;
+     return E_NOT_OK;
+ }
+diff -ruN a/src/ecu.c b/src/ecu.c
+--- a/src/ecu.c	2026-12-25 12:59:13.821241014 +1100
++++ b/src/ecu.c	2026-12-25 16:27:53.090419223 +1100
+@@ -4,6 +4,7 @@
+ #include "FreeRTOS.h"
+ #include "task.h"
+ #include "ComM.h"
++#include "LinIf.h"
+ #include "Dio.h"
+ #include "NetMem.h"
+ #include "Std_Critical.h"
+@@ -29,11 +30,12 @@
+ 
+     extern void Boot_CheckServices(void);
+     Boot_CheckServices();
+-    for (unsigned i=0; i<2; ++i) {
++    for (unsigned i=0; i<3; ++i) {
+         ComM_CommunicationAllowed(i, TRUE);
+     }
+     startupPhase = 3;
+     ComM_RequestComMode(0, COMM_FULL_COMMUNICATION);
++    if (LinIf_WakeUp(0) != E_OK) __builtin_trap();
+     uint32_t last = 0;
+     for (;;) {
+         EcuM_BswServiceFast();
+diff -ruN a/src/LinGw.c b/src/LinGw.c
+--- a/src/LinGw.c	1970-01-01 10:00:00.000000000 +1000
++++ b/src/LinGw.c	2026-12-25 16:27:53.099567384 +1100
+@@ -0,0 +1,25 @@
++/* Schedule table control of the CAN <-> LIN UDS gateway (can3 <-> lin1). PduR calls these hooks for
++ * the gateway routes in config/PduR.json. The other CanTp channels do not use the gateway path. */
++#include "LinIf.h"
++#include "LinIf_Cfg.h"
++#include "LinTp_Cfg.h"
++#include "PduR_Cfg.h"
++
++#define LINGW_CHANNEL 0u
++
++/* A request has been received completely from can3: send it to the slave. */
++void LinTp_GwUserHookRxInd(PduIdType id, Std_ReturnType result) {
++  if ((PDUR_LINGW_RX == id) && (E_OK == result)) {
++    (void)LinIf_ScheduleRequest(LINGW_CHANNEL, LINIF_SCHTBL_LIN1_UDS_REQ);
++  }
++}
++
++/* The last frame of the request is on its way: give the slave slots to respond. The switch happens
++ * when the channel is idle, so this frame is still sent. UDS_RESP stays active until the next
++ * request, which also covers a slave that answers with response-pending first. */
++void LinTp_GwUserHookTxConfirm(PduIdType id, Std_ReturnType result) {
++  (void)result;
++  if (PDUR_LINGW_RX == id) {
++    (void)LinIf_ScheduleRequest(LINGW_CHANNEL, LINIF_SCHTBL_LIN1_UDS_RESP);
++  }
++}
+diff -ruN a/src/Lin_Stm32.c b/src/Lin_Stm32.c
+--- a/src/Lin_Stm32.c	1970-01-01 10:00:00.000000000 +1000
++++ b/src/Lin_Stm32.c	2026-12-25 16:27:53.101045275 +1100
+@@ -0,0 +1,132 @@
++/* LIN master driver on USART2, polled from the EcuM fast loop. Tested on Renode only: its UART has no
++ * break generation or LIN mode, and it does not echo transmitted bytes as a LIN transceiver does. */
++#include "Lin.h"
++#include "Lin_Priv.h"
++#include "LinIf.h"
++#include "FreeRTOS.h"
++#include "task.h"
++#include <string.h>
++
++#define USART2_BASE 0x40004400u
++#define USART_SR (*(volatile uint32_t *)(USART2_BASE + 0x00u))
++#define USART_DR (*(volatile uint32_t *)(USART2_BASE + 0x04u))
++#define USART_BRR (*(volatile uint32_t *)(USART2_BASE + 0x08u))
++#define USART_CR1 (*(volatile uint32_t *)(USART2_BASE + 0x0Cu))
++#define USART_CR2 (*(volatile uint32_t *)(USART2_BASE + 0x10u))
++#define RCC_APB1ENR (*(volatile uint32_t *)0x40023840u)
++#define SR_RXNE (1u << 5)
++#define SR_TXE (1u << 7)
++#define CR1_SBK (1u << 0)
++#define CR1_RE (1u << 2)
++#define CR1_TE (1u << 3)
++#define CR1_UE (1u << 13)
++#define CR2_LINEN (1u << 14)
++#define LIN_SYNC 0x55u
++#define LIN_APB1_HZ 42000000u
++#define LIN_BAUDRATE 19200u
++/* Longest frame plus the 40% tolerance of the LIN specification, and shorter than the 20 ms slots of
++ * config/LinIf.json so that LinIf is idle again when the next slot starts. */
++#define LIN_RESPONSE_TIMEOUT_TICKS pdMS_TO_TICKS(15)
++
++static Lin_ChannelContextType context;
++static const Lin_ChannelConfigType channels[] = {
++  {.context = &context, .baudrate = LIN_BAUDRATE, .hwInstanceId = 0},
++};
++const Lin_ConfigType Lin_Config = {.channelConfigs = channels, .numOfChannels = ARRAY_SIZE(channels)};
++
++static uint8_t txBytes[2u + 8u + 1u]; /* sync, PID, data, checksum */
++static uint8_t txLength, txIndex;
++static uint8_t rxBytes[8u + 1u];
++static uint8_t rxLength, rxIndex;
++static uint8_t pidForChecksum;
++static boolean enhancedChecksum;
++static TickType_t rxStart;
++static Lin_StatusType status = LIN_OPERATIONAL;
++
++static uint8_t Checksum(const uint8_t *data, uint8_t length) {
++  uint16_t sum = enhancedChecksum ? pidForChecksum : 0u;
++  for (uint8_t i = 0u; i < length; i++) {
++    sum += data[i];
++    if (sum > 0xFFu) {
++      sum -= 0xFFu;
++    }
++  }
++  return (uint8_t)~sum;
++}
++
++Std_ReturnType LinAc_Init(uint8_t controller, const Lin_ChannelConfigType *config) {
++  (void)controller;
++  RCC_APB1ENR |= 1u << 17;
++  USART_BRR = LIN_APB1_HZ / config->baudrate;
++  USART_CR2 = CR2_LINEN;
++  USART_CR1 = CR1_UE | CR1_TE | CR1_RE;
++  return E_OK;
++}
++
++Std_ReturnType LinAc_SetSleepMode(uint8_t controller, const Lin_ChannelConfigType *config) {
++  (void)controller;
++  (void)config;
++  USART_CR1 = 0u;
++  status = LIN_CH_SLEEP;
++  return E_OK;
++}
++
++Std_ReturnType Lin_SendFrame(uint8_t channel, const Lin_PduType *pdu) {
++  if ((channel >= ARRAY_SIZE(channels)) || (LIN_CS_STARTED != context.state) || (pdu->Dl > 8u)) {
++    return E_NOT_OK;
++  }
++  while (0u != (USART_SR & SR_RXNE)) {
++    (void)USART_DR; /* a late response of the previous frame */
++  }
++  pidForChecksum = (uint8_t)pdu->Pid;
++  enhancedChecksum = (LIN_ENHANCED_CS == pdu->Cs);
++  txBytes[0] = LIN_SYNC;
++  txBytes[1] = (uint8_t)pdu->Pid;
++  txLength = 2u;
++  txIndex = 0u;
++  rxIndex = 0u;
++  if (LIN_FRAMERESPONSE_TX == pdu->Drc) {
++    memcpy(&txBytes[2], pdu->SduPtr, pdu->Dl);
++    txBytes[2u + pdu->Dl] = Checksum(pdu->SduPtr, pdu->Dl);
++    txLength += pdu->Dl + 1u;
++    rxLength = 0u;
++    status = LIN_TX_BUSY;
++  } else {
++    rxLength = pdu->Dl + 1u;
++    rxStart = xTaskGetTickCount();
++    status = LIN_RX_BUSY;
++  }
++  USART_CR1 |= CR1_SBK;
++  return E_OK;
++}
++
++Lin_StatusType Lin_GetStatus(uint8_t channel, uint8_t **sdu) {
++  (void)channel;
++  if (LIN_RX_OK == status) {
++    *sdu = rxBytes;
++  }
++  return status;
++}
++
++void Lin_MainFunction(void) {
++  while ((txIndex < txLength) && (0u != (USART_SR & SR_TXE))) {
++    USART_DR = txBytes[txIndex++];
++  }
++  if ((LIN_TX_BUSY == status) && (txIndex == txLength)) {
++    status = LIN_TX_OK;
++  }
++}
++
++void Lin_MainFunction_Read(void) {
++  if (LIN_RX_BUSY != status) {
++    return;
++  }
++  while ((rxIndex < rxLength) && (0u != (USART_SR & SR_RXNE))) {
++    rxBytes[rxIndex++] = (uint8_t)USART_DR;
++  }
++  if (rxIndex == rxLength) {
++    status = (Checksum(rxBytes, rxLength - 1u) == rxBytes[rxLength - 1u]) ? LIN_RX_OK : LIN_RX_ERROR;
++  } else if ((xTaskGetTickCount() - rxStart) >= LIN_RESPONSE_TIMEOUT_TICKS) {
++    status = LIN_RX_NO_RESPONSE;
++  }
++}
+diff -ruN a/vendor/autoas/infras/communication/LinIf/LinIf.c b/vendor/autoas/infras/communication/LinIf/LinIf.c
+--- a/vendor/autoas/infras/communication/LinIf/LinIf.c	2026-12-25 12:59:12.860363784 +1100
++++ b/vendor/autoas/infras/communication/LinIf/LinIf.c	2026-12-25 16:27:53.090585082 +1100
+@@ -102,6 +102,12 @@
+     }
+   }
+ 
++  if ((LIN_RX_NO_RESPONSE == status) || (LIN_RX_ERROR == status) || (LIN_TX_ERROR == status) ||
++      (LIN_TX_HEADER_ERROR == status)) {
++    /* the frame is over: a schedule switch only happens when the channel is idle */
++    context->Status = LINIF_STATUS_IDLE;
++  }
++
+   if (result != LINIF_R_NOT_OK) {
+     ASLOG(LINIF, ("%d: TX done with result %d\n", channel, result));
+     (void)entry->Callback(channel, &context->Frame, result);
+diff -ruN a/vendor/autoas/infras/communication/PduR/PduR.c b/vendor/autoas/infras/communication/PduR/PduR.c
+--- a/vendor/autoas/infras/communication/PduR/PduR.c	2026-12-25 12:59:12.857947012 +1100
++++ b/vendor/autoas/infras/communication/PduR/PduR.c	2026-12-25 16:39:08.801255578 +1100
+@@ -289,7 +289,10 @@
+   ASLOG(PDUR, ("PduR_GwStartOfReception %d\n", pathId));
+   if (NULL != RoutingPath->DestTxBufferRef) {
+     buffer = RoutingPath->DestTxBufferRef;
+-    if ((NULL != RoutingPath->GwBuffer) && (RoutingPath->GwBufferSize >= tpSduLength)) {
++    if (buffer->Data == RoutingPath->GwBuffer && NULL != buffer->Data) {
++      /* the static buffer still holds a transfer that is not finished */
++      ret = BUFREQ_E_BUSY;
++    } else if ((NULL != RoutingPath->GwBuffer) && (RoutingPath->GwBufferSize >= tpSduLength)) {
+       buffer->Data = RoutingPath->GwBuffer;
+       buffer->Size = tpSduLength;
+       buffer->Index = 0;
+@@ -397,6 +400,9 @@
+         buffer->Data = NULL;
+       }
+ #endif
++      if (buffer->Data == RoutingPath->GwBuffer) {
++        buffer->Data = NULL; /* failed: release the static buffer */
++      }
+     }
+   }
+ }
+diff -ruN a/verify.py b/verify.py
+--- a/verify.py	2026-12-25 14:21:47.203389219 +1100
++++ b/verify.py	2026-12-25 16:49:54.391878083 +1100
+@@ -29,6 +29,11 @@
+ RESTART_PORT = PORT + 1
+ 
+ UDS_PHYSICAL, UDS_FUNCTIONAL, UDS_RESPONSE = 0x7E0, 0x7DF, 0x7E8
++GATEWAY_REQUEST, GATEWAY_RESPONSE = 0x501, 0x509
++LIN_REQUEST_FRAME, LIN_RESPONSE_FRAME = 0x3C, 0x3D
++LIN_NAD = 5
++GATEWAY_BUFFER = 1024
++GATEWAY_TIMEOUT = 60  # LIN carries 6 bytes per 20 ms of simulated time, and the ECU stays silent meanwhile
+ DID_VERSION, DID_SERIAL = 0xF189, 0xF18C
+ EXPECTED_VERSION = b"01.00.00"
+ DEFAULT_SERIAL = b"0" * 16
+@@ -101,11 +106,14 @@
+ class Uds:
+     """ISO 15765-2 / ISO 14229 tester on bus0."""
+ 
+-    def __init__(self, bus):
++    def __init__(self, bus, physical=UDS_PHYSICAL, response=UDS_RESPONSE):
+         self.bus = bus
++        self.physical = physical
++        self.response = response
++        self.timeout = 3
+ 
+-    def _expect_frame(self, timeout=3):
+-        frame = self.bus.frame(UDS_RESPONSE, timeout)
++    def _expect_frame(self, timeout=None):
++        frame = self.bus.frame(self.response, timeout or self.timeout)
+         if frame is None:
+             raise UdsError("no response from the ECU")
+         return frame
+@@ -127,7 +135,7 @@
+             self.bus.send(ident, bytes([0x20 | ((i + 1) % 16)]) + payload[offset:offset + 7])
+             budget -= 1
+ 
+-    def _receive(self, timeout=3):
++    def _receive(self, timeout=None):
+         frame = self._expect_frame(timeout)
+         kind = frame[0] >> 4
+         if kind == 0:
+@@ -135,7 +143,7 @@
+         assert kind == 1, f"expected a first frame, got {frame.hex(' ')}"
+         length = ((frame[0] & 15) << 8) | frame[1]
+         result = bytearray(frame[2:])
+-        self.bus.send(UDS_PHYSICAL, bytes([0x30, 0, 0]))
++        self.bus.send(self.physical, bytes([0x30, 0, 0]))
+         sequence = 1
+         while len(result) < length:
+             frame = self._expect_frame()
+@@ -144,25 +152,25 @@
+             sequence += 1
+         return bytes(result[:length])
+ 
+-    def raw(self, payload, ident=UDS_PHYSICAL):
++    def raw(self, payload, ident=None):
+         """Send a request and return the final response, skipping response-pending NRCs."""
+-        self._send(bytes(payload), ident)
+-        timeout = 3
++        self._send(bytes(payload), ident or self.physical)
++        timeout = None
+         while True:
+             response = self._receive(timeout)
+             if response[:1] == b"\x7f" and response[2:3] == bytes([NRC_PENDING]):
+-                timeout = P2_STAR_TIMEOUT
++                timeout = max(self.timeout, P2_STAR_TIMEOUT)
+                 continue
+             return response
+ 
+-    def ok(self, payload, ident=UDS_PHYSICAL):
++    def ok(self, payload, ident=None):
+         payload = bytes(payload)
+         response = self.raw(payload, ident)
+         if response[:1] != bytes([payload[0] + 0x40]):
+             raise UdsError(f"{payload[:4].hex(' ')}: expected positive, got {response.hex(' ')}")
+         return response[1:]
+ 
+-    def nrc(self, payload, expected, ident=UDS_PHYSICAL):
++    def nrc(self, payload, expected, ident=None):
+         payload = bytes(payload)
+         response = self.raw(payload, ident)
+         wanted = bytes([0x7F, payload[0], expected])
+@@ -171,7 +179,7 @@
+ 
+     def silent(self, payload, ident, window=0.5):
+         self._send(bytes(payload), ident)
+-        frame = self.bus.frame(UDS_RESPONSE, timeout=window)
++        frame = self.bus.frame(self.response, timeout=window)
+         if frame is not None:
+             raise UdsError(f"{bytes(payload).hex(' ')}: expected no response, got {frame.hex(' ')}")
+ 
+@@ -192,8 +200,8 @@
+     def wait_ready(self, timeout=30):
+         deadline = time.monotonic() + timeout
+         while time.monotonic() < deadline:
+-            self.bus.send(UDS_PHYSICAL, bytes([2, 0x3E, 0]))
+-            frame = self.bus.frame(UDS_RESPONSE, timeout=0.5)
++            self.bus.send(self.physical, bytes([2, 0x3E, 0]))
++            frame = self.bus.frame(self.response, timeout=0.5)
+             if frame is not None and frame[1:3] == bytes([0x7E, 0]):
+                 return
+         raise UdsError("the ECU did not answer after boot")
+@@ -449,6 +457,278 @@
+     uds.session(DEFAULT)
+ 
+ 
++class LinMonitor:
++    """Frames seen on lin1 in the background, in bus order."""
++
++    def __init__(self):
++        self.bus = Bus("lin1")
++        self.frames = []
++        self.running = True
++        self.thread = threading.Thread(target=self._run, daemon=True)
++        self.thread.start()
++
++    def _run(self):
++        while self.running:
++            message = self.bus.read(0.1)
++            if message and message[0] == "frame":
++                data = bytes.fromhex(message[3]) if len(message) > 3 else b""
++                self.frames.append((int(message[1], 16), data))
++
++    def take(self, settle=0.2):
++        """All frames so far, after giving the last ones time to arrive."""
++        time.sleep(settle)
++        frames, self.frames = self.frames, []
++        return frames
++
++    def wait_polls(self, count, timeout=60):
++        """Wait for this many more empty UDS_RESP polls. Counts simulated time, unlike a sleep."""
++        deadline = time.monotonic() + timeout
++        seen = len(self.frames)
++        while time.monotonic() < deadline:
++            frames = self.frames[seen:]
++            if sum(1 for ident, data in frames if ident == LIN_RESPONSE_FRAME and not data) >= count:
++                return
++            time.sleep(0.02)
++        raise UdsError(f"fewer than {count} UDS_RESP polls on lin1")
++
++    def close(self):
++        self.running = False
++        self.thread.join()
++        self.bus.close()
++
++
++def lin_sdu(frames):
++    """Reassemble one LIN-TP message from (nad, payload) frames, checking NAD and sequence."""
++    assert frames, "no LIN frames"
++    first = frames[0]
++    assert all(frame[0] == LIN_NAD for frame in frames), [frame.hex(" ") for frame in frames]
++    if first[1] >> 4 == 0:
++        assert len(frames) == 1, [frame.hex(" ") for frame in frames]
++        return first[2:2 + (first[1] & 15)]
++    assert first[1] >> 4 == 1, first.hex(" ")
++    size = ((first[1] & 15) << 8) | first[2]
++    sdu = bytearray(first[3:])
++    for sequence, frame in enumerate(frames[1:], 1):
++        assert frame[1] == 0x20 | (sequence % 16), frame.hex(" ")
++        sdu += frame[2:]
++    assert len(sdu) >= size, f"{len(sdu)} of {size} bytes"
++    return bytes(sdu[:size])
++
++
++def check_lin_exchange(frames, request, response):
++    """UDS_REQ carries the request, then UDS_RESP polls for the response; the schedules never mix."""
++    kinds = [ident for ident, _ in frames]
++    assert LIN_REQUEST_FRAME in kinds, "the request was not forwarded to LIN"
++    start = kinds.index(LIN_REQUEST_FRAME)
++    end = len(kinds) - kinds[::-1].index(LIN_REQUEST_FRAME)
++    assert all(kind == LIN_RESPONSE_FRAME for kind in kinds[:start]), kinds
++    assert all(kind == LIN_REQUEST_FRAME for kind in kinds[start:end]), f"schedules mixed: {kinds}"
++    assert all(kind == LIN_RESPONSE_FRAME for kind in kinds[end:]), kinds
++    assert end < len(kinds), "no UDS_RESP polling after the request"
++    sent = lin_sdu([data for _, data in frames[start:end]])
++    assert sent == bytes(request), f"on LIN: {sent.hex(' ')}"
++    answered = [data for ident, data in frames[end:] if data]
++    assert lin_sdu(answered) == bytes(response), f"from LIN: {lin_sdu(answered).hex(' ')}"
++
++
++class Gateway:
++    """A tester on can3 and a view of lin1."""
++
++    def __enter__(self):
++        self.bus = Bus("can3")
++        self.uds = Uds(self.bus, GATEWAY_REQUEST, GATEWAY_RESPONSE)
++        self.uds.timeout = GATEWAY_TIMEOUT
++        self.lin = LinMonitor()
++        self.control = Bus("lin1")
++        self.settle()
++        return self
++
++    def __exit__(self, *_):
++        self.slave(LIN_NAD, LIN_NAD)
++        self.control.close()
++        self.lin.close()
++        self.bus.close()
++
++    def slave(self, listens, responds):
++        self.control.write(f"linslave {listens} {responds}")
++        while self.control.read() != ["ok"]:
++            pass  # lin1 frames in front of the answer
++
++    def settle(self):
++        """Let anything still in flight end: after a request and a full response, the bus is idle."""
++        self.uds.ok([0x3E, 0x00])
++        self.lin.wait_polls(3)
++        self.lin.take()
++
++    def no_response(self, request, polls=10):
++        """The request is forwarded, yet nothing comes back while the slave gets many chances."""
++        self.uds._send(bytes(request), GATEWAY_REQUEST)
++        self.lin.wait_polls(polls)
++        frame = self.bus.frame(GATEWAY_RESPONSE, timeout=0.05)
++        assert frame is None, f"unexpected response {frame.hex(' ')}"
++
++    def exchange(self, request, expected):
++        self.lin.take()
++        response = self.uds.raw(request)
++        assert response == bytes(expected), f"on can3: {response.hex(' ')}"
++        check_lin_exchange(self.lin.take(), request, expected)
++
++
++def test_gateway_forwarding(_uds):
++    """0x501 on can3 -> NAD 5 on lin1 -> 0x509 on can3, in single and multi frame sizes."""
++    with Gateway() as gw:
++        gw.lin.take()
++        gw.exchange([0x3E, 0x00], [0x7E, 0x00])
++        gw.exchange([0x10, 0x03], [0x50, 0x03, 0x00, 0x32, 0x01, 0xF4])
++        gw.exchange([0x22, 0xF1, 0x90], b"\x62\xF1\x90LIN-SLAVE-NAD-05")  # multi frame response
++        gw.exchange([0x11, 0x01], [0x7F, 0x11, 0x11])  # the slave's own NRC comes through
++        # Around the LIN-TP frame sizes, and the largest request and response of the gateway buffers.
++        for size in (1, 3, 4, 8, 9, 14, 200, GATEWAY_BUFFER - 3):
++            payload = bytes((i * 29 + size) & 0xFF for i in range(size))
++            gw.exchange(bytes([0x2E, 0xF1, 0x98]) + payload, [0x6E, 0xF1, 0x98])
++            gw.exchange([0x22, 0xF1, 0x98], bytes([0x62, 0xF1, 0x98]) + payload)
++
++
++def test_gateway_schedules(_uds):
++    """The channel changes schedule for each request and keeps working with a silent slave."""
++    with Gateway() as gw:
++        gw.lin.wait_polls(5)
++        frames = gw.lin.take()
++        assert all(ident == LIN_RESPONSE_FRAME and not data for ident, data in frames), frames
++
++        # Nothing is listening: the master still gets back from UDS_RESP to UDS_REQ and back.
++        gw.slave(6, 6)
++        gw.lin.take()
++        for _ in range(3):
++            gw.no_response([0x3E, 0x00])
++            frames = gw.lin.take()
++            kinds = [ident for ident, _ in frames]
++            assert LIN_REQUEST_FRAME in kinds, f"no switch to UDS_REQ: {kinds}"
++            assert kinds[-1] == LIN_RESPONSE_FRAME, f"no switch back to UDS_RESP: {kinds}"
++            assert all(not data for ident, data in frames if ident == LIN_RESPONSE_FRAME)
++
++        # A response from any other NAD is not forwarded.
++        gw.slave(LIN_NAD, 6)
++        gw.no_response([0x3E, 0x00])
++        gw.slave(LIN_NAD, LIN_NAD)
++        gw.exchange([0x3E, 0x00], [0x7E, 0x00])
++
++        # Response pending: UDS_RESP stays active for the final response, which gets through too.
++        gw.lin.take()
++        gw.bus.send(GATEWAY_REQUEST, bytes([4, 0x31, 0x01, 0xFF, 0x00]))
++        first = gw.bus.frame(GATEWAY_RESPONSE, GATEWAY_TIMEOUT)
++        assert first and first[:4] == bytes([3, 0x7F, 0x31, 0x78]), first
++        final = gw.bus.frame(GATEWAY_RESPONSE, GATEWAY_TIMEOUT)
++        assert final and final[:5] == bytes([4, 0x71, 0x01, 0xFF, 0x00]), final
++        frames = gw.lin.take()
++        kinds = [ident for ident, _ in frames]
++        assert kinds.count(LIN_REQUEST_FRAME) == 1, kinds
++
++
++def test_gateway_limits(_uds):
++    """A request that does not fit, or arrives during a transfer, must not corrupt anything."""
++    with Gateway() as gw:
++        # Larger than the gateway buffer: refused with flow control overflow, nothing goes to LIN.
++        size = GATEWAY_BUFFER + 1
++        gw.bus.send(GATEWAY_REQUEST, bytes([0x10 | (size >> 8), size & 255, 0x2E, 0xF1, 0x98, 1, 2, 3]))
++        control = gw.bus.frame(GATEWAY_RESPONSE, timeout=GATEWAY_TIMEOUT)
++        assert control and control[0] == 0x32, f"expected overflow, got {control}"
++        gw.lin.wait_polls(5)
++        assert all(ident == LIN_RESPONSE_FRAME for ident, _ in gw.lin.take()), "forwarded to LIN"
++
++        # A request while the previous one is still on LIN: the one in progress stays intact.
++        payload = bytes((i * 7 + 3) & 0xFF for i in range(120))
++        long_request = bytes([0x2E, 0xF1, 0x98]) + payload
++        gw.uds._send(long_request, GATEWAY_REQUEST)
++        deadline = time.monotonic() + GATEWAY_TIMEOUT
++        while not any(ident == LIN_REQUEST_FRAME for ident, _ in gw.lin.frames):
++            assert time.monotonic() < deadline, "the request never reached LIN"
++            time.sleep(0.005)
++        gw.bus.send(GATEWAY_REQUEST, bytes([2, 0x3E, 0x00]))  # a single frame is dropped
++        other = bytes([0x2E, 0xF1, 0x98]) + bytes(60)
++        gw.bus.send(GATEWAY_REQUEST, bytes([0x10, len(other)]) + other[:6])
++        control = gw.bus.frame(GATEWAY_RESPONSE, timeout=GATEWAY_TIMEOUT)
++        assert control and control[0] == 0x32, f"expected overflow while busy, got {control}"
++        response = gw.bus.frame(GATEWAY_RESPONSE, timeout=GATEWAY_TIMEOUT)
++        assert response and response[:4] == bytes([3, 0x6E, 0xF1, 0x98]), f"got {response}"
++        gw.lin.wait_polls(3)
++        frames = gw.lin.take()
++        sent = [d for ident, d in frames if ident == LIN_REQUEST_FRAME]
++        assert lin_sdu(sent) == long_request, "the request on LIN was corrupted"
++        assert gw.uds.ok([0x22, 0xF1, 0x98])[2:] == payload, "the slave stored something else"
++
++        # An aborted CAN transfer leaves the gateway usable.
++        gw.bus.send(GATEWAY_REQUEST, bytes([0x10, 40, 0x2E, 0xF1, 0x98, 9, 9, 9]))
++        control = gw.bus.frame(GATEWAY_RESPONSE, timeout=GATEWAY_TIMEOUT)
++        assert control and control[0] == 0x30, f"expected flow control, got {control}"
++        gw.lin.wait_polls(100)  # 2 s of simulated time, longer than N_Cr
++        gw.exchange([0x3E, 0x00], [0x7E, 0x00])
++
++
++def test_gateway_isolation(uds):
++    """Only 0x501 on can3 reaches lin1, and UDS of this ECU is not reachable from can3."""
++    with Gateway() as gw:
++        can1 = Bus("can1")
++        can2 = Bus("can2")
++        try:
++            gw.lin.take()
++            can1.send(GATEWAY_REQUEST, bytes([2, 0x3E, 0]))
++            can2.send(GATEWAY_REQUEST, bytes([2, 0x3E, 0]))
++            gw.bus.send(0x502, bytes([2, 0x3E, 0]))
++            gw.bus.send(UDS_PHYSICAL, bytes([2, 0x3E, 0]))
++            gw.lin.wait_polls(10)
++            assert gw.bus.frame(UDS_RESPONSE, timeout=0.05) is None
++            assert gw.bus.frame(GATEWAY_RESPONSE, timeout=0.05) is None
++            frames = gw.lin.take()
++            assert all(ident == LIN_RESPONSE_FRAME and not data for ident, data in frames), frames
++            assert uds.ok([0x22, 0xF1, 0x89])[2:] == EXPECTED_VERSION
++        finally:
++            can1.close()
++            can2.close()
++
++
++def test_all_traffic_together(uds):
++    """can1 UDS, the reverse path on can1/can2 and the gateway on can3/lin1 at the same time."""
++    rx, tx = Bus("can1"), Bus("can2")
++    failures = []
++
++    def reverse():
++        try:
++            for _ in range(3):
++                assert_reverse(rx, tx, 120)
++        except BaseException as error:
++            failures.append(error)
++
++    def gateway():
++        try:
++            with Gateway() as gw:
++                for size in (20, 100, 300):
++                    payload = bytes((i * 13 + size) & 0xFF for i in range(size))
++                    gw.uds.ok(bytes([0x2E, 0xF1, 0x98]) + payload)
++                    response = gw.uds.ok([0x22, 0xF1, 0x98])
++                    assert response[2:] == payload, f"{size} bytes differ"
++        except BaseException as error:
++            failures.append(error)
++
++    threads = [threading.Thread(target=target) for target in (reverse, gateway)]
++    for thread in threads:
++        thread.start()
++    try:
++        start, image = firmware_image()
++        uds.session(EXTENDED)
++        while any(thread.is_alive() for thread in threads):
++            assert uds.read_did(DID_VERSION) == EXPECTED_VERSION
++            assert upload(uds, start, 300) == image[:300]
++    finally:
++        for thread in threads:
++            thread.join()
++        rx.close()
++        tx.close()
++    if failures:
++        raise failures[0]
++    uds.session(DEFAULT)
++
++
+ class PrivateSimulation:
+     """A Renode instance of its own, stopped with SIGKILL to model a power cut."""
+ 
+@@ -532,6 +812,9 @@
+             assert response == bytes([0x7F, 0x2E, NRC_RANGE]), "machine Reset enters default session"
+             serial = uds.read_did(DID_SERIAL)
+             assert serial == b"RESTART-TEST-299", f"after machine Reset: {serial}"
++            gateway = Uds(Bus("can3", RESTART_PORT), GATEWAY_REQUEST, GATEWAY_RESPONSE)
++            gateway.timeout = GATEWAY_TIMEOUT
++            assert gateway.ok([0x3E, 0x00]) == b"\x00", "gateway after machine Reset"
+ 
+ 
+ def main():
+@@ -556,6 +839,11 @@
+         ("set/get serial number", test_serial_number),
+         ("data upload", lambda u: test_upload(u, options.full_upload)),
+         ("UDS and reverse traffic together", test_traffic_mix),
++        ("can3 to lin1 gateway forwarding", test_gateway_forwarding),
++        ("lin1 UDS_REQ/UDS_RESP schedules", test_gateway_schedules),
++        ("can3 gateway limits and aborted transfers", test_gateway_limits),
++        ("can3 gateway isolation", test_gateway_isolation),
++        ("all buses together", test_all_traffic_together),
+     ]
+     if not options.skip_restart:
+         tests.append(("serial number after Renode restart", test_restart))

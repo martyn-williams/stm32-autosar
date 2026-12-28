@@ -1,0 +1,501 @@
+diff -ruN a/bridge.py b/bridge.py
+--- a/bridge.py	2026-12-25 17:04:36.829621891 +1100
++++ b/bridge.py	2026-12-25 17:42:26.472332960 +1100
+@@ -7,6 +7,7 @@
+ from System import Action, Array, Byte, Convert, UInt32, UInt64
+ from System.IO import File
+ from Antmicro.Renode.Core.CAN import CANMessageFrame
++from Antmicro.Renode.Core import EmulationManager
+ from Antmicro.Renode.Time import TimeInterval
+ 
+ # The Fls and Eep ranges of src/Storage.c, including their signature words.
+@@ -52,10 +53,12 @@
+         self.responses = []
+         self.pending_polls = 0
+         self.stored = [0x5A] * 8
++        self.bytes_seen = 0
+         usart.CharReceived += self.on_byte
+ 
+     def on_byte(self, value):
+         value = int(value)
++        self.bytes_seen += 1
+         if self.state == self.WAIT_SYNC:
+             if value == LIN_SYNC:
+                 self.state = self.WAIT_PID
+@@ -234,10 +237,16 @@
+ 
+     lin_slave = LinSlave(monitor.Machine["sysbus.usart2"], publish_bytes)
+ 
++    # There is no LED to look at in a simulation: show what the pin does in this terminal.
++    def led_changed(_, state):
++        print("[%s] LIN LED %s" % (time.strftime("%H:%M:%S"), "ON  - UDS request forwarded to lin1" if state else "OFF"))
++    monitor.Machine["sysbus.gpioPortD.linLed"].StateChanged += led_changed
++
+     # STMCAN's RX FIFO is not thread safe and holds three frames, so frames from the sockets must not
+     # be handed over directly: they enter the controller one at a time, from the machine's own time.
+     incoming = dict((name, deque()) for name in controllers)
+     delivering = dict((name, False) for name in controllers)
++    delivered = dict((name, 0) for name in controllers)
+     incoming_lock = threading.Lock()
+ 
+     def schedule_delivery(bus):
+@@ -250,6 +259,7 @@
+         with incoming_lock:
+             frame, sender = incoming[bus].popleft()
+             delivering[bus] = more = len(incoming[bus]) > 0
++            delivered[bus] += 1
+         if more:
+             schedule_delivery(bus)
+         publish(bus, frame, sender)
+@@ -288,6 +298,13 @@
+                         # Test hook: the NAD the slave listens to and the one it responds with.
+                         lin_slave.nad, lin_slave.reply_nad = int(fields[1]), int(fields[2])
+                         peer.sendall("< ok >")
++                    elif fields == ["status"]:
++                        # For verify.py: what happened so far on the simulator side.
++                        version = EmulationManager.Instance.VersionString.replace(" ", "_")
++                        peer.sendall("< status %s %d %d >" % (version, delivered["can3"], lin_slave.bytes_seen))
++                    elif fields[:1] == ["peek"] and len(fields) == 2:
++                        value = monitor.Machine.SystemBus.ReadDoubleWord(UInt64(int(fields[1], 16)))
++                        peer.sendall("< peek %X >" % value)
+                     elif fields[:1] == ["send"] and bus in controllers:
+                         ident = int(fields[1], 16)
+                         size = int(fields[2])
+diff -ruN a/config/README.md b/config/README.md
+--- a/config/README.md	2026-12-25 16:39:08.801629731 +1100
++++ b/config/README.md	2026-12-25 17:42:26.473892395 +1100
+@@ -39,6 +39,10 @@
+ in each direction. `src/LinGw.c` does the switching and `src/Lin_Stm32.c` is the LIN
+ driver on USART2 at 19200 baud.
+ 
++Every forwarded request flashes the LED on PD13 (`Dio` channel 1) for 100 ms. Renode has
++no LED to look at, so `bridge.py` prints each change of that pin in the terminal of
++`./simulate.command`.
++
+ Simulation only: the STM32F407 has no third CAN controller, so `sim.resc` adds one at
+ the address of CAN3 on the STM32F413. The slave is simulated in `bridge.py`, and
+ `bridge.py` also shows lin1 as a bus, with an empty `0x3D` frame for a poll that nobody
+diff -ruN a/sim.resc b/sim.resc
+--- a/sim.resc	2026-12-25 16:27:53.090462747 +1100
++++ b/sim.resc	2026-12-25 17:42:26.470237905 +1100
+@@ -1,6 +1,11 @@
+ mach create "STM32F407"
+ machine LoadPlatformDescription @platforms/cpus/stm32f4.repl
+ machine LoadPlatformDescriptionFromString "can3: CAN.STMCAN @ sysbus <0x40003400, +0x400>"
++machine LoadPlatformDescriptionFromString """
++linLed: Miscellaneous.LED @ gpioPortD
++gpioPortD:
++    13 -> linLed@0
++"""
+ logLevel 3 sysbus.usart2
+ macro reset
+ """
+diff -ruN a/src/Board.c b/src/Board.c
+--- a/src/Board.c	2026-12-25 16:27:53.090233893 +1100
++++ b/src/Board.c	2026-12-25 17:42:26.468515725 +1100
+@@ -2,6 +2,7 @@
+ #include "Port_Priv.h"
+ #include "Dio.h"
+ #include "Dio_Priv.h"
++#include "Dio_Cfg.h"
+ #include "CanIf.h"
+ #include "CanSM_CanIf.h"
+ #include "Dcm.h"
+@@ -13,11 +14,11 @@
+ static volatile uint32_t *gpio(uint8_t port) {
+     return (volatile uint32_t *)(0x40020000u + port * 0x400u);
+ }
+-/* PB8/PB9 = CAN1, PB12/PB13 = CAN2, PD12 = status LED, PA2/PA3 = USART2 (lin1). */
++/* PB8/PB9 = CAN1, PB12/PB13 = CAN2, PD12 = status LED, PD13 = LIN activity LED, PA2/PA3 = USART2 (lin1). */
+ static const Port_PortPinConfigType pins[] = {
+     {.port=1,.pin=8,.pinMode=2,.mode=9}, {.port=1,.pin=9,.pinMode=2,.mode=9},
+     {.port=1,.pin=12,.pinMode=2,.mode=9}, {.port=1,.pin=13,.pinMode=2,.mode=9},
+-    {.port=3,.pin=12,.pinMode=1},
++    {.port=3,.pin=12,.pinMode=1}, {.port=3,.pin=13,.pinMode=1},
+     {.port=0,.pin=2,.pinMode=2,.mode=7}, {.port=0,.pin=3,.pinMode=2,.mode=7}
+ };
+ const Port_ConfigType Port_Config = {pins,ARRAY_SIZE(pins)};
+@@ -31,8 +32,10 @@
+     shift = (p->pin % 8) * 4;
+     regs[bank] = (regs[bank] & ~(15u << shift)) | ((uint32_t)p->mode << shift);
+ }
+-static const Dio_ChannelConfigType led = {.port=3,.pin=12};
+-const Dio_ConfigType Dio_Config = {&led,1};
++static const Dio_ChannelConfigType leds[] = {
++    [DIO_CHANNEL_STATUS_LED] = {.port=3,.pin=12}, [DIO_CHANNEL_LIN_LED] = {.port=3,.pin=13}
++};
++const Dio_ConfigType Dio_Config = {leds,ARRAY_SIZE(leds)};
+ void DioAc_WriteChannel(Dio_ChannelType id,const Dio_ChannelConfigType *p,Dio_LevelType level) {
+     (void)id;
+     gpio(p->port)[6] = 1u << (p->pin + (level ? 0 : 16));
+@@ -99,7 +102,7 @@
+     const void *version;
+     uint16_t size;
+     uint8_t wire,decoded;
+-    Dio_WriteChannel(0,STD_HIGH);
++    Dio_WriteChannel(DIO_CHANNEL_STATUS_LED,STD_HIGH);
+     Boot_Completed("Dio");
+     if (Rod_ReadData(&RoD_AppSimConfig,0,&version,&size)!=E_OK || size!=2) __builtin_trap();
+     Boot_Completed("RoD");
+diff -ruN a/src/Can_Stm32.c b/src/Can_Stm32.c
+--- a/src/Can_Stm32.c	2026-12-25 16:30:36.438223702 +1100
++++ b/src/Can_Stm32.c	2026-12-25 17:42:26.468746741 +1100
+@@ -11,16 +11,19 @@
+ #define CAN3_REGS(type, can1Regs) \
+     ((volatile type *)(CAN3_BASE + ((uintptr_t)(can1Regs) - (uintptr_t)CAN1_CtrlSts)))
+ 
+-static volatile Can_CtrlNSts *const ctrl[] = {CAN1_CtrlSts, CAN2_CtrlSts,
+-                                              CAN3_REGS(Can_CtrlNSts, CAN1_CtrlSts)};
+-static volatile Can_TxMbx *const tx[] = {CAN1_TxMbx0, CAN2_TxMbx0, CAN3_REGS(Can_TxMbx, CAN1_TxMbx0)};
+-static volatile Can_RxMbx *const rx[] = {CAN1_RxMbx0, CAN2_RxMbx0, CAN3_REGS(Can_RxMbx, CAN1_RxMbx0)};
++static volatile Can_CtrlNSts *ctrl[CAN_CONTROLLERS];
++static volatile Can_TxMbx *tx[CAN_CONTROLLERS];
++static volatile Can_RxMbx *rx[CAN_CONTROLLERS];
++volatile uint32_t canRxFrames[CAN_CONTROLLERS]; /* read by verify.py when the gateway does not answer */
+ static Can_ControllerStateType mode[CAN_CONTROLLERS];
+ static PduIdType handle[CAN_CONTROLLERS];
+ static bool pending[CAN_CONTROLLERS];
+ 
+ void Can_Init(const Can_ConfigType *config) {
+     (void)config;
++    ctrl[0] = CAN1_CtrlSts; ctrl[1] = CAN2_CtrlSts; ctrl[2] = CAN3_REGS(Can_CtrlNSts, CAN1_CtrlSts);
++    tx[0] = CAN1_TxMbx0; tx[1] = CAN2_TxMbx0; tx[2] = CAN3_REGS(Can_TxMbx, CAN1_TxMbx0);
++    rx[0] = CAN1_RxMbx0; rx[1] = CAN2_RxMbx0; rx[2] = CAN3_REGS(Can_RxMbx, CAN1_RxMbx0);
+     *(volatile uint32_t *)0x40023840 |= 3u << 25;
+     for (unsigned i=0; i<CAN_CONTROLLERS; ++i) {
+         ctrl[i]->ulMCReg.val = 1;
+@@ -91,6 +94,7 @@
+         uint32_t words[] = {rx[i]->ulRXDATALReg.val, rx[i]->ulRXDATAHReg.val};
+         uint8_t size = rx[i]->ulRXDLCTSReg.val & 15;
+         ctrl[i]->ulRF0Reg.val = 1u << 5;
++        ++canRxFrames[i];
+         if ((reg & 2) || size > 8) continue;
+         Can_HwType hw = {.ControllerId=i, .Hoh=i,
+                          .CanId=(reg & 4) ? ((reg >> 3) | 0x80000000u) : reg >> 21};
+diff -ruN a/src/Dio_Cfg.h b/src/Dio_Cfg.h
+--- a/src/Dio_Cfg.h	2026-12-25 12:59:13.821026410 +1100
++++ b/src/Dio_Cfg.h	2026-12-25 17:42:26.407311322 +1100
+@@ -1 +1,3 @@
+ #pragma once
++#define DIO_CHANNEL_STATUS_LED 0u
++#define DIO_CHANNEL_LIN_LED 1u
+diff -ruN a/src/ecu.c b/src/ecu.c
+--- a/src/ecu.c	2026-12-25 16:27:53.090419223 +1100
++++ b/src/ecu.c	2026-12-25 17:42:26.468666272 +1100
+@@ -5,6 +5,7 @@
+ #include "task.h"
+ #include "ComM.h"
+ #include "LinIf.h"
++#include "LinGw.h"
+ #include "Dio.h"
+ #include "NetMem.h"
+ #include "Std_Critical.h"
+@@ -42,6 +43,7 @@
+         if (milliseconds - last >= 10) {
+             last += 10;
+             EcuM_BswService();
++            LinGw_MainFunction();
+         }
+     }
+ }
+diff -ruN a/src/LinGw.c b/src/LinGw.c
+--- a/src/LinGw.c	2026-12-25 16:27:53.099567384 +1100
++++ b/src/LinGw.c	2026-12-25 17:42:49.873590183 +1100
+@@ -1,16 +1,32 @@
+ /* Schedule table control of the CAN <-> LIN UDS gateway (can3 <-> lin1). PduR calls these hooks for
+  * the gateway routes in config/PduR.json. The other CanTp channels do not use the gateway path. */
++#include "LinGw.h"
++#include "Dio.h"
++#include "Dio_Cfg.h"
+ #include "LinIf.h"
+ #include "LinIf_Cfg.h"
+ #include "LinTp_Cfg.h"
+ #include "PduR_Cfg.h"
+ 
+ #define LINGW_CHANNEL 0u
++#define LED_FLASH_CYCLES 10u /* 100 ms of LinGw_MainFunction */
+ 
+-/* A request has been received completely from can3: send it to the slave. */
++volatile uint32_t linGwRequests; /* read by verify.py when the gateway does not answer */
++static uint8_t ledCycles;
++
++/* A request has been received completely from can3: send it to the slave and flash the LED. */
+ void LinTp_GwUserHookRxInd(PduIdType id, Std_ReturnType result) {
+   if ((PDUR_LINGW_RX == id) && (E_OK == result)) {
++    ++linGwRequests;
+     (void)LinIf_ScheduleRequest(LINGW_CHANNEL, LINIF_SCHTBL_LIN1_UDS_REQ);
++    Dio_WriteChannel(DIO_CHANNEL_LIN_LED, STD_HIGH);
++    ledCycles = LED_FLASH_CYCLES;
++  }
++}
++
++void LinGw_MainFunction(void) {
++  if ((ledCycles > 0u) && (0u == --ledCycles)) {
++    Dio_WriteChannel(DIO_CHANNEL_LIN_LED, STD_LOW);
+   }
+ }
+ 
+diff -ruN a/src/LinGw.h b/src/LinGw.h
+--- a/src/LinGw.h	1970-01-01 10:00:00.000000000 +1000
++++ b/src/LinGw.h	2026-12-25 17:42:26.407341665 +1100
+@@ -0,0 +1,2 @@
++#pragma once
++void LinGw_MainFunction(void); /* every 10 ms */
+diff -ruN a/src/Lin_Stm32.c b/src/Lin_Stm32.c
+--- a/src/Lin_Stm32.c	2026-12-25 16:27:53.101045275 +1100
++++ b/src/Lin_Stm32.c	2026-12-25 17:42:26.469295320 +1100
+@@ -42,6 +42,7 @@
+ static boolean enhancedChecksum;
+ static TickType_t rxStart;
+ static Lin_StatusType status = LIN_OPERATIONAL;
++volatile uint32_t linFramesStarted; /* read by verify.py when the gateway does not answer */
+ 
+ static uint8_t Checksum(const uint8_t *data, uint8_t length) {
+   uint16_t sum = enhancedChecksum ? pidForChecksum : 0u;
+@@ -97,6 +98,7 @@
+     status = LIN_RX_BUSY;
+   }
+   USART_CR1 |= CR1_SBK;
++  ++linFramesStarted;
+   return E_OK;
+ }
+ 
+diff -ruN a/src/Uds.c b/src/Uds.c
+--- a/src/Uds.c	2026-12-25 13:15:20.772449507 +1100
++++ b/src/Uds.c	2026-12-25 17:42:26.470070454 +1100
+@@ -5,7 +5,7 @@
+ #include "NvM_Cfg.h"
+ #include <string.h>
+ 
+-#define UDS_SW_VERSION "01.00.00"
++#define UDS_SW_VERSION "01.04.00"
+ #define UDS_SERIAL_SIZE sizeof(((SerialNumberType *)0)->value)
+ #define UDS_FLASH_BASE 0x08000000u
+ 
+diff -ruN a/verify.py b/verify.py
+--- a/verify.py	2026-12-25 16:49:54.391878083 +1100
++++ b/verify.py	2026-12-25 17:51:40.940557027 +1100
+@@ -13,6 +13,7 @@
+ import argparse
+ import os
+ import pty
++import re
+ import signal
+ import socket
+ import struct
+@@ -35,7 +36,7 @@
+ GATEWAY_BUFFER = 1024
+ GATEWAY_TIMEOUT = 60  # LIN carries 6 bytes per 20 ms of simulated time, and the ECU stays silent meanwhile
+ DID_VERSION, DID_SERIAL = 0xF189, 0xF18C
+-EXPECTED_VERSION = b"01.00.00"
++EXPECTED_VERSION = b"01.04.00"
+ DEFAULT_SERIAL = b"0" * 16
+ DEFAULT, PROGRAMMING, EXTENDED = 0x01, 0x02, 0x03
+ NRC_SUBFUNCTION = 0x12
+@@ -203,6 +204,9 @@
+             self.bus.send(self.physical, bytes([2, 0x3E, 0]))
+             frame = self.bus.frame(self.response, timeout=0.5)
+             if frame is not None and frame[1:3] == bytes([0x7E, 0]):
++                # Earlier probes may still get answered: those must not look like later responses.
++                while self.bus.frame(self.response, timeout=0.5) is not None:
++                    pass
+                 return
+         raise UdsError("the ECU did not answer after boot")
+ 
+@@ -735,6 +739,7 @@
+     def __init__(self, nvm_file):
+         self.nvm_file = nvm_file
+         self.process = None
++        self.output = ""
+ 
+     def __enter__(self):
+         command = os.environ.get("STM_AUTOSAR_SIM", str(ROOT / "simulate.command"))
+@@ -762,14 +767,20 @@
+     def monitor(self, command):
+         os.write(self.terminal, command.encode() + b"\n")
+ 
+-    @staticmethod
+-    def _drain(fd):
++    def _drain(self, fd):
+         try:
+-            while os.read(fd, 4096):
+-                pass
++            while True:
++                chunk = os.read(fd, 4096)
++                if not chunk:
++                    break
++                self.output += chunk.decode(errors="replace")
+         except OSError:
+             pass
+ 
++    def led_lines(self):
++        """The LIN LED changes shown in the terminal of ./simulate.command, oldest first."""
++        return re.findall(r"LIN LED (ON|OFF)", self.output)
++
+     def __exit__(self, *_):
+         try:
+             os.killpg(self.process.pid, signal.SIGKILL)
+@@ -785,6 +796,29 @@
+                 break
+ 
+ 
++def test_lin_led(_uds):
++    """One flash in the ./simulate.command terminal per request forwarded to lin1, and only then."""
++    def wait_for_changes(count):
++        deadline = time.monotonic() + GATEWAY_TIMEOUT
++        while len(simulation.led_lines()) < count and time.monotonic() < deadline:
++            time.sleep(0.02)
++
++    with tempfile.TemporaryDirectory() as folder:
++        simulation = PrivateSimulation(Path(folder) / "nvm.bin")
++        with simulation as uds:
++            assert uds.read_did(DID_VERSION) == EXPECTED_VERSION  # UDS on can1 goes nowhere near LIN
++            assert simulation.led_lines() == [], simulation.led_lines()
++            gateway = Uds(Bus("can3", RESTART_PORT), GATEWAY_REQUEST, GATEWAY_RESPONSE)
++            gateway.timeout = GATEWAY_TIMEOUT
++            for flash in range(1, 4):
++                gateway.ok([0x3E, 0x00])
++                wait_for_changes(2 * flash)
++                assert simulation.led_lines() == ["ON", "OFF"] * flash, simulation.led_lines()
++            for _ in range(30):  # the slave keeps being polled, which is not a forwarded request
++                uds.ok([0x3E, 0x00])
++            assert len(simulation.led_lines()) == 6, simulation.led_lines()
++
++
+ def test_restart(_uds):
+     """The serial number survives killing and relaunching Renode, also after Fee bank swaps."""
+     with tempfile.TemporaryDirectory() as folder:
+@@ -817,6 +851,98 @@
+             assert gateway.ok([0x3E, 0x00]) == b"\x00", "gateway after machine Reset"
+ 
+ 
++def elf_symbols(names):
++    """Addresses of these symbols in build/reverse.elf; missing ones are left out."""
++    elf = (ROOT / "build/reverse.elf").read_bytes()
++    shoff, = struct.unpack_from("<I", elf, 32)
++    shentsize, shnum = struct.unpack_from("<HH", elf, 46)
++    found = {}
++    for i in range(shnum):
++        fields = struct.unpack_from("<10I", elf, shoff + i * shentsize)
++        if fields[1] != 2:  # SHT_SYMTAB
++            continue
++        strtab_offset = struct.unpack_from("<10I", elf, shoff + fields[6] * shentsize)[4]
++        for offset in range(fields[4], fields[4] + fields[5], fields[9]):
++            name, value = struct.unpack_from("<II", elf, offset)
++            end = elf.index(b"\0", strtab_offset + name)
++            text = elf[strtab_offset + name:end].decode()
++            if text in names:
++                found[text] = value
++    return found
++
++
++class Probe:
++    """Asks the bridge about the simulation; gives up when Renode no longer answers."""
++
++    def __init__(self):
++        self.bus = Bus("lin1")
++
++    def ask(self, command, reply):
++        self.bus.write(command)
++        deadline = time.monotonic() + 5
++        while time.monotonic() < deadline:
++            message = self.bus.read(1)
++            if message and message[0] == reply:
++                return message[1:]
++        raise UdsError(f"Renode does not answer {command!r}")
++
++    def peek(self, address):
++        return int(self.ask(f"peek {address:X}", "peek")[0], 16)
++
++
++def diagnose_gateway():
++    """Follow one request through the layers and name the first one it does not get past."""
++    print("--- gateway diagnosis: one request on can3 ---", flush=True)
++    try:
++        probe = Probe()
++        names = ["canRxFrames", "linGwRequests", "linFramesStarted"]
++        symbols = elf_symbols(names)
++        missing = [name for name in names if name not in symbols]
++        if missing:
++            print(f"build/reverse.elf has no {missing}: run ./build.sh and restart ./simulate.command")
++            return
++
++        def counters():
++            version, delivered, lin_bytes = probe.ask("status", "status")
++            return {"renode": version.replace("_", " "), "delivered": int(delivered), "lin bytes": int(lin_bytes),
++                    "firmware can3": probe.peek(symbols["canRxFrames"] + 8),
++                    "gateway": probe.peek(symbols["linGwRequests"]),
++                    "lin frames": probe.peek(symbols["linFramesStarted"])}
++
++        before = counters()
++        can3 = Bus("can3")
++        can3.send(GATEWAY_REQUEST, bytes([2, 0x3E, 0x00]))
++        response = can3.frame(GATEWAY_RESPONSE, timeout=10)
++        time.sleep(1)
++        after = counters()
++        can3.close()
++        print(f"Renode: {after['renode']}")
++        change = {key: after[key] - before[key] for key in after if key != "renode"}
++        print(f"response on can3: {response.hex(' ') if response else 'none'}")
++        print(f"since the request: {change}")
++        registers = {"can3 MCR": 0x40003400, "MSR": 0x40003404, "FMR": 0x40003600, "FS1R": 0x4000360C,
++                     "FA1R": 0x4000361C, "F0R1": 0x40003640, "F0R2": 0x40003644,
++                     "usart2 SR": 0x40004400, "BRR": 0x40004408, "CR1": 0x4000440C, "CR2": 0x40004410}
++        print(", ".join(f"{name}={probe.peek(address):08X}" for name, address in registers.items()))
++        if not change["delivered"]:
++            print("-> the bridge did not deliver the frame to can3: Renode's clock is not running?")
++        elif not change["firmware can3"]:
++            print("-> can3 got the frame but the firmware did not: the CAN3 filter or controller")
++        elif not change["gateway"]:
++            print("-> the firmware got the frame but no request completed: CanIf, CanTp or PduR")
++        elif not change["lin frames"]:
++            print("-> the request reached the gateway but no LIN frame started: LinIf or its schedules")
++        elif not change["lin bytes"]:
++            print("-> the driver started LIN frames but no byte came out of USART2")
++        elif not response:
++            print("-> LIN bytes reached the slave but no response reached can3: the slave or LinTp")
++        else:
++            print("-> this request went through, so the failure depends on what ran before it")
++        probe.bus.close()
++    except (UdsError, OSError, EOFError, ValueError) as error:
++        print(f"-> diagnosis stopped: {error}. Check the ./simulate.command terminal for a fatal error.")
++
++
+ def main():
+     parser = argparse.ArgumentParser(description=__doc__,
+                                      formatter_class=argparse.RawDescriptionHelpFormatter)
+@@ -828,6 +954,12 @@
+     uds = Uds(bus)
+     uds.wait_ready()
+     uds.session(DEFAULT)
++    version = uds.read_did(DID_VERSION)
++    if version != EXPECTED_VERSION:
++        print(f"The running firmware is {version.decode()}, this verify.py is for "
++              f"{EXPECTED_VERSION.decode()}: run ./build.sh, check that it ends without errors, "
++              "and restart ./simulate.command.")
++        return 2
+     original_serial = uds.read_did(DID_SERIAL)
+ 
+     tests = [
+@@ -846,9 +978,11 @@
+         ("all buses together", test_all_traffic_together),
+     ]
+     if not options.skip_restart:
++        tests.append(("LIN LED flash in the terminal", test_lin_led))
+         tests.append(("serial number after Renode restart", test_restart))
+ 
+     failed = 0
++    diagnosed = False
+     for name, test in tests:
+         started = time.monotonic()
+         try:
+@@ -858,6 +992,9 @@
+             failed += 1
+             print(f"FAIL {name}", flush=True)
+             traceback.print_exc()
++            if test in (test_gateway_forwarding, test_gateway_schedules) and not diagnosed:
++                diagnosed = True
++                diagnose_gateway()
+             try:  # let the next test start from a known state
+                 uds.bus.frame(UDS_RESPONSE, timeout=1)
+                 uds.ok([0x10, DEFAULT])

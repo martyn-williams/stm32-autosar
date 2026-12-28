@@ -1,0 +1,6 @@
+{
+  "Class": "Xcp",
+  "PacketPoolSize": 8,
+  "MainFunctionPeriod": 10,
+  "Services": []
+}

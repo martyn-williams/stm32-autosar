@@ -1,0 +1,87 @@
+{
+  "Class": "CanIf",
+  "Networks": [
+    {
+      "Name": "Request",
+      "RxPdus": [
+        {
+          "Name": "Request_RX",
+          "Id": "0x701",
+          "Up": "CanTp"
+        },
+        {
+          "Name": "P2P_RX",
+          "Id": "0x7E0",
+          "Up": "CanTp"
+        },
+        {
+          "Name": "P2A_RX",
+          "Id": "0x7DF",
+          "Up": "CanTp"
+        }
+      ],
+      "TxPdus": [
+        {
+          "Name": "Request_TX",
+          "Id": "0x709",
+          "Up": "CanTp"
+        },
+        {
+          "Name": "OSEKNM0_TX",
+          "Id": "0x400",
+          "Up": "OsekNm"
+        },
+        {
+          "Name": "XCP_ON_CAN_TX",
+          "Id": "0x6f1",
+          "Up": "Xcp"
+        },
+        {
+          "Name": "P2P_TX",
+          "Id": "0x7E8",
+          "Up": "CanTp"
+        },
+        {
+          "Name": "P2A_TX",
+          "Id": "0x7E8",
+          "Up": "CanTp"
+        }
+      ]
+    },
+    {
+      "Name": "Response",
+      "RxPdus": [
+        {
+          "Name": "Response_RX",
+          "Id": "0x80000809",
+          "Up": "CanTp"
+        }
+      ],
+      "TxPdus": [
+        {
+          "Name": "Response_TX",
+          "Id": "0x80000801",
+          "Up": "CanTp"
+        }
+      ]
+    },
+    {
+      "Name": "LinGw",
+      "RxPdus": [
+        {
+          "Name": "LINGW_RX",
+          "Id": "0x501",
+          "Up": "CanTp"
+        }
+      ],
+      "TxPdus": [
+        {
+          "Name": "LINGW_TX",
+          "Id": "0x509",
+          "Up": "CanTp"
+        }
+      ]
+    }
+  ],
+  "UseRxCallout": true
+}

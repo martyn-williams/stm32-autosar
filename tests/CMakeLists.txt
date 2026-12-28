@@ -1,0 +1,18 @@
+cmake_minimum_required(VERSION 3.20)
+project(stm_autosar_tests LANGUAGES C CXX)
+set(CMAKE_CXX_STANDARD 17)
+set(CMAKE_CXX_STANDARD_REQUIRED ON)
+include(FetchContent)
+find_package(GTest CONFIG QUIET)
+if(NOT GTest_FOUND)
+  FetchContent_Declare(googletest GIT_REPOSITORY https://github.com/google/googletest.git
+                       GIT_TAG 52eb8108c5bdec04579160ae17225d66034bd723)
+  FetchContent_MakeAvailable(googletest)
+endif()
+enable_testing()
+add_executable(reverse_tests reverse_test.cpp ../src/Reverse.c)
+target_include_directories(reverse_tests PRIVATE ../src ../config/GEN
+  ../vendor/autoas/infras/include ../vendor/autoas/infras/communication/PduR)
+target_link_libraries(reverse_tests PRIVATE GTest::gtest_main)
+include(GoogleTest)
+gtest_discover_tests(reverse_tests)

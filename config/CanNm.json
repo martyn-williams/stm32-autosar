@@ -1,0 +1,12 @@
+{
+  "Class": "CanNm",
+  "MainFunctionPeriod": 10,
+  "RemoteSleepIndEnabled": false,
+  "CoordinatorSyncSupport": false,
+  "GlobalPnSupport": false,
+  "CarWakeupSupport": false,
+  "PassiveStartupRepeatEnabled": false,
+  "RequestBitAutoSet": false,
+  "ComUserDataSupport": false,
+  "Networks": []
+}

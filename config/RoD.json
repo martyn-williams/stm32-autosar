@@ -1,0 +1,21 @@
+{
+  "Class": "RoD",
+  "Name": "AppSim",
+  "Blocks": [
+    {
+      "Name": "FirmwareVersion",
+      "Data": [
+        {
+          "Name": "Major",
+          "Type": "uint8",
+          "Value": 1
+        },
+        {
+          "Name": "Minor",
+          "Type": "uint8",
+          "Value": 0
+        }
+      ]
+    }
+  ]
+}

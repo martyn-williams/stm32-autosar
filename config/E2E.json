@@ -1,0 +1,24 @@
+{
+  "Class": "E2E",
+  "ProtectP11": [
+    {
+      "Name": "SimulationTx",
+      "DataID": "0x1234",
+      "DataIDMode": "NIBBLE",
+      "CRCOffset": 48,
+      "CounterOffset": 56,
+      "DataIDNibbleOffset": 60
+    }
+  ],
+  "CheckP11": [
+    {
+      "Name": "SimulationRx",
+      "DataID": "0x5678",
+      "DataIDMode": "NIBBLE",
+      "CRCOffset": 48,
+      "CounterOffset": 56,
+      "DataIDNibbleOffset": 60,
+      "MaxDeltaCounter": 1
+    }
+  ]
+}

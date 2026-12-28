@@ -1,0 +1,29 @@
+{
+  "Class": "Net",
+  "Modules": [
+    {
+      "Class": "SomeIp",
+      "Servers": [],
+      "Clients": [],
+      "Name": "SomeIp",
+      "SD": {
+        "Hostname": "stm32",
+        "Multicast": "239.1.1.1"
+      },
+      "Structs": []
+    },
+    {
+      "Class": "DoIp",
+      "Targets": [],
+      "Name": "DoIp",
+      "Discovery": "239.1.1.2:13400",
+      "MaxConnections": 1,
+      "Routines": [],
+      "Testers": []
+    },
+    {
+      "Class": "SoAd",
+      "Sockets": []
+    }
+  ]
+}

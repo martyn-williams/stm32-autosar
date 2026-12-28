@@ -1,0 +1,18 @@
+{
+  "Class": "LinTp",
+  "MainFunctionPeriod": 10,
+  "LinkLayerDataLength": 8,
+  "GwUserHook": true,
+  "Channels": [
+    {
+      "Name": "LINGW",
+      "GateWay": true,
+      "N_TA": 5,
+      "STmin": 0,
+      "Padding": 255,
+      "N_As": 1000,
+      "N_Bs": 1000,
+      "N_Cr": 1000
+    }
+  ]
+}

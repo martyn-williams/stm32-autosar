@@ -1,0 +1,11 @@
+{
+  "Class": "SecOC",
+  "MainFunctionPeriod": 10,
+  "FreshnessValueManager": [
+    {
+      "Name": "SimulationFreshness",
+      "GenDummy": true,
+      "Length": 16
+    }
+  ]
+}

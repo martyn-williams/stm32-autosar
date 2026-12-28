@@ -1,0 +1,18 @@
+{
+  "Class": "Com",
+  "MainFunctionPeriod": 10,
+  "Networks": [
+    {
+      "Name": "CAN0",
+      "Network": "CAN",
+      "Me": "STM32",
+      "Messages": []
+    },
+    {
+      "Name": "CAN1",
+      "Network": "CAN",
+      "Me": "STM32",
+      "Messages": []
+    }
+  ]
+}

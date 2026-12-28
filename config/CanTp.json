@@ -1,0 +1,34 @@
+{
+  "Class": "CanTp",
+  "Channels": [
+    {
+      "Name": "Request",
+      "STmin": 2,
+      "BS": 2,
+      "RxPduId": "Request_RX",
+      "TxPduId": "Response_TX"
+    },
+    {
+      "Name": "Response",
+      "STmin": 2,
+      "BS": 2,
+      "RxPduId": "Request_RX",
+      "TxPduId": "Response_TX"
+    },
+    {
+      "Name": "P2P",
+      "STmin": 0,
+      "BS": 8
+    },
+    {
+      "Name": "P2A",
+      "ComType": "FUNCTIONAL"
+    },
+    {
+      "Name": "LINGW",
+      "STmin": 0,
+      "BS": 8
+    }
+  ],
+  "UseTxConfirmation": true
+}

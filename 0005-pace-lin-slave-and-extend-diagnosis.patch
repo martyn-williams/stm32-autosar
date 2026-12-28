@@ -1,0 +1,203 @@
+diff -ruN a/bridge.py b/bridge.py
+--- a/bridge.py	2026-12-25 17:42:26.472332960 +1100
++++ b/bridge.py	2026-12-25 18:14:47.791389870 +1100
+@@ -17,6 +17,8 @@
+ 
+ # Time one frame occupies the simulated bus, about an 8-byte frame at 500 kbit/s.
+ CAN_FRAME_TIME_US = 250
++# Ten bits at 19200 baud.
++LIN_BYTE_TIME_US = 521
+ 
+ LIN_SYNC = 0x55
+ LIN_MASTER_REQUEST = 0x3C
+@@ -54,6 +56,9 @@
+         self.pending_polls = 0
+         self.stored = [0x5A] * 8
+         self.bytes_seen = 0
++        self.frames_bad = 0
++        self.requests_served = 0
++        self.frames_answered = 0
+         usart.CharReceived += self.on_byte
+ 
+     def on_byte(self, value):
+@@ -76,6 +81,8 @@
+                 if lin_checksum(self.data[:8]) == self.data[8]:
+                     self.publish("lin1", LIN_MASTER_REQUEST, self.data[:8])
+                     self.receive(self.data[:8])
++                else:
++                    self.frames_bad += 1
+ 
+     def respond(self):
+         if self.pending_polls:
+@@ -86,10 +93,19 @@
+             self.publish("lin1", LIN_SLAVE_RESPONSE, [])
+             return
+         frame = self.responses.pop(0)
+-        for value in frame + [lin_checksum(frame)]:
+-            self.usart.WriteChar(Byte(value))
++        self.frames_answered += 1
++        self.send_byte(frame + [lin_checksum(frame)])
+         self.publish("lin1", LIN_SLAVE_RESPONSE, frame)
+ 
++    def send_byte(self, remaining):
++        # A byte at a time at the bus speed, as a real node does: this runs inside the UART's transmit
++        # callback, and a UART does not have to take a burst of bytes, or any during its own transmit.
++        def write(_):
++            self.usart.WriteChar(Byte(remaining[0]))
++            if len(remaining) > 1:
++                self.send_byte(remaining[1:])
++        monitor.Machine.ScheduleAction(TimeInterval.FromMicroseconds(LIN_BYTE_TIME_US), Action[TimeInterval](write))
++
+     def receive(self, frame):
+         if frame[0] != self.nad:
+             return
+@@ -115,6 +131,7 @@
+         self.serve(self.request)
+ 
+     def serve(self, request):
++        self.requests_served += 1
+         sid = request[0]
+         did = request[1:3]
+         if sid == 0x3E and len(request) == 2:
+@@ -301,7 +318,8 @@
+                     elif fields == ["status"]:
+                         # For verify.py: what happened so far on the simulator side.
+                         version = EmulationManager.Instance.VersionString.replace(" ", "_")
+-                        peer.sendall("< status %s %d %d >" % (version, delivered["can3"], lin_slave.bytes_seen))
++                        peer.sendall("< status %s %d %d %d %d %d >" % (version, delivered["can3"], lin_slave.bytes_seen,
++                                     lin_slave.frames_bad, lin_slave.requests_served, lin_slave.frames_answered))
+                     elif fields[:1] == ["peek"] and len(fields) == 2:
+                         value = monitor.Machine.SystemBus.ReadDoubleWord(UInt64(int(fields[1], 16)))
+                         peer.sendall("< peek %X >" % value)
+diff -ruN a/src/Lin_Stm32.c b/src/Lin_Stm32.c
+--- a/src/Lin_Stm32.c	2026-12-25 17:42:26.469295320 +1100
++++ b/src/Lin_Stm32.c	2026-12-25 18:14:47.793158995 +1100
+@@ -36,13 +36,13 @@
+ 
+ static uint8_t txBytes[2u + 8u + 1u]; /* sync, PID, data, checksum */
+ static uint8_t txLength, txIndex;
+-static uint8_t rxBytes[8u + 1u];
++uint8_t linRxBytes[8u + 1u]; /* global, and the counters below, for the diagnosis in verify.py */
+ static uint8_t rxLength, rxIndex;
+ static uint8_t pidForChecksum;
+ static boolean enhancedChecksum;
+ static TickType_t rxStart;
+ static Lin_StatusType status = LIN_OPERATIONAL;
+-volatile uint32_t linFramesStarted; /* read by verify.py when the gateway does not answer */
++volatile uint32_t linFramesStarted, linRxByteCount, linRxOk, linRxBad, linRxTimeouts;
+ 
+ static uint8_t Checksum(const uint8_t *data, uint8_t length) {
+   uint16_t sum = enhancedChecksum ? pidForChecksum : 0u;
+@@ -105,7 +105,7 @@
+ Lin_StatusType Lin_GetStatus(uint8_t channel, uint8_t **sdu) {
+   (void)channel;
+   if (LIN_RX_OK == status) {
+-    *sdu = rxBytes;
++    *sdu = linRxBytes;
+   }
+   return status;
+ }
+@@ -124,11 +124,18 @@
+     return;
+   }
+   while ((rxIndex < rxLength) && (0u != (USART_SR & SR_RXNE))) {
+-    rxBytes[rxIndex++] = (uint8_t)USART_DR;
++    linRxBytes[rxIndex++] = (uint8_t)USART_DR;
++    ++linRxByteCount;
+   }
+   if (rxIndex == rxLength) {
+-    status = (Checksum(rxBytes, rxLength - 1u) == rxBytes[rxLength - 1u]) ? LIN_RX_OK : LIN_RX_ERROR;
++    status = (Checksum(linRxBytes, rxLength - 1u) == linRxBytes[rxLength - 1u]) ? LIN_RX_OK : LIN_RX_ERROR;
++    if (LIN_RX_OK == status) {
++      ++linRxOk;
++    } else {
++      ++linRxBad;
++    }
+   } else if ((xTaskGetTickCount() - rxStart) >= LIN_RESPONSE_TIMEOUT_TICKS) {
+     status = LIN_RX_NO_RESPONSE;
++    ++linRxTimeouts;
+   }
+ }
+diff -ruN a/src/Uds.c b/src/Uds.c
+--- a/src/Uds.c	2026-12-25 17:42:26.470070454 +1100
++++ b/src/Uds.c	2026-12-25 18:14:47.793630147 +1100
+@@ -5,7 +5,7 @@
+ #include "NvM_Cfg.h"
+ #include <string.h>
+ 
+-#define UDS_SW_VERSION "01.04.00"
++#define UDS_SW_VERSION "01.05.00"
+ #define UDS_SERIAL_SIZE sizeof(((SerialNumberType *)0)->value)
+ #define UDS_FLASH_BASE 0x08000000u
+ 
+diff -ruN a/verify.py b/verify.py
+--- a/verify.py	2026-12-25 17:51:40.940557027 +1100
++++ b/verify.py	2026-12-25 18:14:47.794404741 +1100
+@@ -36,7 +36,7 @@
+ GATEWAY_BUFFER = 1024
+ GATEWAY_TIMEOUT = 60  # LIN carries 6 bytes per 20 ms of simulated time, and the ECU stays silent meanwhile
+ DID_VERSION, DID_SERIAL = 0xF189, 0xF18C
+-EXPECTED_VERSION = b"01.04.00"
++EXPECTED_VERSION = b"01.05.00"
+ DEFAULT_SERIAL = b"0" * 16
+ DEFAULT, PROGRAMMING, EXTENDED = 0x01, 0x02, 0x03
+ NRC_SUBFUNCTION = 0x12
+@@ -895,7 +895,10 @@
+     print("--- gateway diagnosis: one request on can3 ---", flush=True)
+     try:
+         probe = Probe()
+-        names = ["canRxFrames", "linGwRequests", "linFramesStarted"]
++        firmware = {"firmware can3": "canRxFrames", "gateway": "linGwRequests", "lin frames": "linFramesStarted",
++                    "fw lin rx bytes": "linRxByteCount", "fw lin rx ok": "linRxOk", "fw lin rx bad": "linRxBad",
++                    "fw lin rx timeouts": "linRxTimeouts"}
++        names = list(firmware.values()) + ["linRxBytes"]
+         symbols = elf_symbols(names)
+         missing = [name for name in names if name not in symbols]
+         if missing:
+@@ -903,11 +906,14 @@
+             return
+ 
+         def counters():
+-            version, delivered, lin_bytes = probe.ask("status", "status")
+-            return {"renode": version.replace("_", " "), "delivered": int(delivered), "lin bytes": int(lin_bytes),
+-                    "firmware can3": probe.peek(symbols["canRxFrames"] + 8),
+-                    "gateway": probe.peek(symbols["linGwRequests"]),
+-                    "lin frames": probe.peek(symbols["linFramesStarted"])}
++            version, *values = probe.ask("status", "status")
++            delivered, lin_bytes, bad, served, answered = map(int, values)
++            result = {"renode": version.replace("_", " "), "delivered": delivered, "lin bytes": lin_bytes,
++                      "slave bad frames": bad, "slave requests": served, "slave answers": answered}
++            for key, name in firmware.items():
++                # The can3 entry of canRxFrames[] is the third one.
++                result[key] = probe.peek(symbols[name] + (8 if name == "canRxFrames" else 0))
++            return result
+ 
+         before = counters()
+         can3 = Bus("can3")
+@@ -924,6 +930,8 @@
+                      "FA1R": 0x4000361C, "F0R1": 0x40003640, "F0R2": 0x40003644,
+                      "usart2 SR": 0x40004400, "BRR": 0x40004408, "CR1": 0x4000440C, "CR2": 0x40004410}
+         print(", ".join(f"{name}={probe.peek(address):08X}" for name, address in registers.items()))
++        last = b"".join(struct.pack("<I", probe.peek(symbols["linRxBytes"] + i)) for i in (0, 4, 8))[:9]
++        print(f"last LIN response bytes read by the firmware: {last.hex(' ')}")
+         if not change["delivered"]:
+             print("-> the bridge did not deliver the frame to can3: Renode's clock is not running?")
+         elif not change["firmware can3"]:
+@@ -934,8 +942,16 @@
+             print("-> the request reached the gateway but no LIN frame started: LinIf or its schedules")
+         elif not change["lin bytes"]:
+             print("-> the driver started LIN frames but no byte came out of USART2")
++        elif not change["slave requests"]:
++            print("-> LIN bytes reached the slave but it served no request: the slave's LIN parsing")
++        elif not change["slave answers"]:
++            print("-> the slave served the request but was not asked for the answer: the UDS_RESP schedule")
++        elif not change["fw lin rx bytes"]:
++            print("-> the slave answered but the firmware read no byte: USART2 receive in this Renode")
++        elif not change["fw lin rx ok"]:
++            print("-> the firmware read bytes but no valid frame: USART2 loses or changes bytes in this Renode")
+         elif not response:
+-            print("-> LIN bytes reached the slave but no response reached can3: the slave or LinTp")
++            print("-> the firmware received the LIN response but can3 got nothing: LinTp or the gateway")
+         else:
+             print("-> this request went through, so the failure depends on what ran before it")
+         probe.bus.close()

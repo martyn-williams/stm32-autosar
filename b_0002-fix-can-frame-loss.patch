@@ -1,0 +1,145 @@
+diff -ruN a/bridge.py b/bridge.py
+--- a/bridge.py	2026-12-25 13:26:24.261134134 +1100
++++ b/bridge.py	2026-12-25 15:05:50.741936124 +1100
+@@ -12,6 +12,11 @@
+ NVM_SIZE = 0x5004
+ NVM_FLS_SIGNATURE_OFFSET = 0x2000
+ 
++# bxCAN receive FIFO 0 status register and its number-of-pending-messages field.
++CAN_RF0R = 0x0C
++CAN_RF0R_FMP_MASK = 3
++CAN_RX_FIFO_DEPTH = 3
++
+ def start_nvm(path):
+     """fsmcBank1 is RAM in Renode, so mirror the simulated NV memory to a file on the host."""
+     bus = monitor.Machine.SystemBus
+@@ -67,6 +72,36 @@
+     lock = threading.RLock()
+     flush_nvm = start_nvm(os.environ.get("STM_AUTOSAR_NVM_FILE", str(nvm_path)))
+ 
++    # The controller model is not thread safe: calling it from a socket thread while the CPU reads
++    # the FIFO loses frames and can crash Renode. So frames are only handed over in a synced state,
++    # when the CPU is stopped, one per bus at a time and only when the FIFO has room, like a bus
++    # whose frames arrive one after the other.
++    time_source = monitor.Machine.LocalTimeSource
++    inbox = {"can1": [], "can2": []}
++    inbox_lock = threading.Lock()
++    pump_scheduled = [False]
++
++    def pump(_):
++        ready = []
++        with inbox_lock:
++            for bus, frames in inbox.items():
++                pending = controllers[bus].ReadDoubleWord(CAN_RF0R) & CAN_RF0R_FMP_MASK
++                if frames and pending < CAN_RX_FIFO_DEPTH:
++                    ready.append((bus, frames.pop(0)))
++            again = pump_scheduled[0] = any(inbox.values())
++        for bus, frame in ready:
++            controllers[bus].OnFrameReceived(frame)
++        if again:
++            time_source.ExecuteInNearestSyncedState(pump)
++
++    def deliver(bus, frame):
++        with inbox_lock:
++            inbox[bus].append(frame)
++            start_pump = not pump_scheduled[0]
++            pump_scheduled[0] = True
++        if start_pump:
++            time_source.ExecuteInNearestSyncedState(pump)
++
+     def publish(bus, frame, sender=None):
+         data = "".join("%02X" % b for b in frame.Data)
+         line = "< frame %X %.6f %s >" % (frame.Id, time.time(), data)
+@@ -127,7 +162,7 @@
+                         frame = CANMessageFrame(UInt32(fid), Array[Byte](data),
+                                                 bool(ident & 0x80000000 or fid > 2047), False, False, False)
+                         publish(bus, frame, peer)
+-                        controllers[bus].OnFrameReceived(frame)
++                        deliver(bus, frame)
+                 if len(pending) > 4096:
+                     break
+         except (socket.error, ValueError, IndexError):
+diff -ruN a/src/Can_Stm32.c b/src/Can_Stm32.c
+--- a/src/Can_Stm32.c	2026-12-25 13:15:20.772335721 +1100
++++ b/src/Can_Stm32.c	2026-12-25 15:33:25.118329841 +1100
+@@ -8,8 +8,12 @@
+ static volatile Can_TxMbx *const tx[] = {CAN1_TxMbx0, CAN2_TxMbx0};
+ static volatile Can_RxMbx *const rx[] = {CAN1_RxMbx0, CAN2_RxMbx0};
+ static Can_ControllerStateType mode[2];
+-static PduIdType handle[2];
+-static bool pending[2];
++/* All three mailboxes are used: with a single one, a busy channel that sends its next frame from its
++ * TX confirmation keeps the mailbox occupied and starves the other channels on the same bus. */
++#define CAN_TX_MAILBOXES 3u
++_Static_assert(sizeof(Can_TxMbx) == 16u, "mailboxes are indexed from mailbox 0");
++static PduIdType handle[2][CAN_TX_MAILBOXES];
++static uint8_t pending[2]; /* one bit per mailbox */
+ 
+ void Can_Init(const Can_ConfigType *config) {
+     (void)config;
+@@ -47,30 +51,40 @@
+ }
+ Std_ReturnType Can_Write(Can_HwHandleType i, const Can_PduType *p) {
+     if (i >= 2 || mode[i] != CAN_CS_STARTED || !p || p->length > 8) return E_NOT_OK;
+-    if (pending[i] || !(ctrl[i]->ulTSReg.val & (1u << 26))) return E_BUSY;
++    uint32_t status = ctrl[i]->ulTSReg.val;
++    unsigned m = 0;
++    while (m < CAN_TX_MAILBOXES && ((pending[i] & (1u << m)) || !(status & (1u << (26 + m))))) ++m;
++    if (m == CAN_TX_MAILBOXES) return E_BUSY;
+     uint32_t words[2] = {0};
+     memcpy(words, p->sdu, p->length);
+-    handle[i] = p->swPduHandle;
+-    pending[i] = true;
+-    tx[i]->ulTXDATALReg.val = words[0];
+-    tx[i]->ulTXDATAHReg.val = words[1];
+-    tx[i]->ulTXDLCTSReg.val = p->length;
+-    tx[i]->ulTXIDRQReg.val = ((p->id & 0x80000000u) ? ((p->id << 3) | 4u) : (p->id << 21)) | 1;
++    handle[i][m] = p->swPduHandle;
++    pending[i] |= 1u << m;
++    volatile Can_TxMbx *mailbox = tx[i] + m;
++    mailbox->ulTXDATALReg.val = words[0];
++    mailbox->ulTXDATAHReg.val = words[1];
++    mailbox->ulTXDLCTSReg.val = p->length;
++    mailbox->ulTXIDRQReg.val = ((p->id & 0x80000000u) ? ((p->id << 3) | 4u) : (p->id << 21)) | 1;
+     return E_OK;
+ }
+ void Can_MainFunction_Write(void) {
+     for (unsigned i=0; i<2; ++i) {
+-        uint32_t status = ctrl[i]->ulTSReg.val;
+-        if (pending[i] && (status & 1)) {
+-            ctrl[i]->ulTSReg.val = 1;
+-            pending[i] = false;
+-            if (status & 2) CanIf_TxConfirmation(handle[i]);
++        for (unsigned m=0; m<CAN_TX_MAILBOXES; ++m) {
++            uint32_t status = ctrl[i]->ulTSReg.val >> (8 * m);
++            if ((pending[i] & (1u << m)) && (status & 1)) {
++                ctrl[i]->ulTSReg.val = 1u << (8 * m);
++                pending[i] &= ~(1u << m);
++                if (status & 2) CanIf_TxConfirmation(handle[i][m]);
++            }
+         }
+     }
+ }
+ void Can_MainFunction_Read(void) {
+     for (unsigned i=0; i<2; ++i) {
+         if (mode[i] != CAN_CS_STARTED || !(ctrl[i]->ulRF0Reg.val & 3)) continue;
++        /* A frame in the FIFO followed our earlier transmissions on the bus, so confirm those first:
++         * otherwise CanTp still sees its transmission as active and drops a request that comes in
++         * right after the end of a response. */
++        Can_MainFunction_Write();
+         uint32_t reg = rx[i]->ulRXIDReg.val;
+         uint32_t words[] = {rx[i]->ulRXDATALReg.val, rx[i]->ulRXDATAHReg.val};
+         uint8_t size = rx[i]->ulRXDLCTSReg.val & 15;
+diff -ruN a/verify.py b/verify.py
+--- a/verify.py	2026-12-25 13:28:44.493184850 +1100
++++ b/verify.py	2026-12-25 15:05:50.742251998 +1100
+@@ -271,7 +271,8 @@
+         assert control and control[0] == 0x30
+         for i, offset in enumerate(range(6, length, 7)):
+             if i and control[1] and i % control[1] == 0:
+-                assert rx.frame(0x709)[0] == 0x30
++                control = rx.frame(0x709)
++                assert control and control[0] == 0x30, f"no flow control after {i} consecutive frames"
+             time.sleep(control[2] / 1000)
+             rx.send(0x701, bytes([0x20 | ((i + 1) % 16)]) + payload[offset:offset + 7])
+         first = tx.frame(0x801)

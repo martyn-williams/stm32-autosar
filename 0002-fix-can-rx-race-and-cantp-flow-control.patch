@@ -1,0 +1,143 @@
+diff -ruN a/bridge.py b/bridge.py
+--- a/bridge.py	2026-12-25 13:26:24.261134134 +1100
++++ b/bridge.py	2026-12-25 14:21:47.203221603 +1100
+@@ -3,15 +3,20 @@
+ import threading
+ import time
+ import os
+-from System import Array, Byte, Convert, UInt32, UInt64
++from collections import deque
++from System import Action, Array, Byte, Convert, UInt32, UInt64
+ from System.IO import File
+ from Antmicro.Renode.Core.CAN import CANMessageFrame
++from Antmicro.Renode.Time import TimeInterval
+ 
+ # The Fls and Eep ranges of src/Storage.c, including their signature words.
+ NVM_BASE = 0x60000000
+ NVM_SIZE = 0x5004
+ NVM_FLS_SIGNATURE_OFFSET = 0x2000
+ 
++# Time one frame occupies the simulated bus, about an 8-byte frame at 500 kbit/s.
++CAN_FRAME_TIME_US = 250
++
+ def start_nvm(path):
+     """fsmcBank1 is RAM in Renode, so mirror the simulated NV memory to a file on the host."""
+     bus = monitor.Machine.SystemBus
+@@ -96,6 +101,32 @@
+     controllers["can1"].FrameSent += can1_tx
+     controllers["can2"].FrameSent += can2_tx
+ 
++    # STMCAN's RX FIFO is not thread safe and holds three frames, so frames from the sockets must not
++    # be handed over directly: they enter the controller one at a time, from the machine's own time.
++    incoming = {"can1": deque(), "can2": deque()}
++    delivering = {"can1": False, "can2": False}
++    incoming_lock = threading.Lock()
++
++    def schedule_delivery(bus):
++        action = Action[TimeInterval](lambda _: deliver(bus))
++        monitor.Machine.ScheduleAction(TimeInterval.FromMicroseconds(CAN_FRAME_TIME_US), action)
++
++    def deliver(bus):
++        with incoming_lock:
++            frame, sender = incoming[bus].popleft()
++            delivering[bus] = len(incoming[bus]) > 0
++            if delivering[bus]:
++                schedule_delivery(bus)
++        publish(bus, frame, sender)
++        controllers[bus].OnFrameReceived(frame)
++
++    def receive(bus, frame, sender):
++        with incoming_lock:
++            incoming[bus].append((frame, sender))
++            if not delivering[bus]:
++                delivering[bus] = True
++                schedule_delivery(bus)
++
+     def serve(peer):
+         bus = None
+         try:
+@@ -126,8 +157,7 @@
+                         fid = ident & 0x1fffffff
+                         frame = CANMessageFrame(UInt32(fid), Array[Byte](data),
+                                                 bool(ident & 0x80000000 or fid > 2047), False, False, False)
+-                        publish(bus, frame, peer)
+-                        controllers[bus].OnFrameReceived(frame)
++                        receive(bus, frame, peer)
+                 if len(pending) > 4096:
+                     break
+         except (socket.error, ValueError, IndexError):
+diff -ruN a/vendor/autoas/infras/communication/CanTp/CanTp.c b/vendor/autoas/infras/communication/CanTp/CanTp.c
+--- a/vendor/autoas/infras/communication/CanTp/CanTp.c	2026-12-25 12:59:12.855574590 +1100
++++ b/vendor/autoas/infras/communication/CanTp/CanTp.c	2026-12-25 14:21:47.202945463 +1100
+@@ -241,6 +241,7 @@
+     context->State = CANTP_RESEND_FC_OVFLW;
+   }
+ #else
++  context->BS = config->BS; /* also when the FC has to be resent later */
+   r = CanIf_Transmit(config->CanIfTxPduId, &context->PduInfo);
+   if (E_OK == r) {
+     STD_TOPIC_ISOTP(rxPduId, FALSE, CanIf_CanTpGetTxCanId(config->CanIfTxPduId),
+@@ -259,7 +260,6 @@
+       CanTp_ResetToIdle(context);
+ #endif
+     }
+-    context->BS = config->BS;
+   } else {
+     CanTpSetAlarm(config->N_As);
+     if (CANTP_N_PCI_CTS == flowStatus) {
+diff -ruN a/verify.py b/verify.py
+--- a/verify.py	2026-12-25 13:28:44.493184850 +1100
++++ b/verify.py	2026-12-25 14:21:47.203389219 +1100
+@@ -40,6 +40,7 @@
+ NRC_BLOCK_COUNTER = 0x73
+ NRC_PENDING = 0x78
+ NRC_NOT_IN_SESSION = 0x7F
++P2_STAR_TIMEOUT = 6  # the ECU announces P2*Server = 5 s after a response-pending NRC
+ 
+ 
+ class Bus:
+@@ -103,8 +104,8 @@
+     def __init__(self, bus):
+         self.bus = bus
+ 
+-    def _expect_frame(self):
+-        frame = self.bus.frame(UDS_RESPONSE)
++    def _expect_frame(self, timeout=3):
++        frame = self.bus.frame(UDS_RESPONSE, timeout)
+         if frame is None:
+             raise UdsError("no response from the ECU")
+         return frame
+@@ -126,8 +127,8 @@
+             self.bus.send(ident, bytes([0x20 | ((i + 1) % 16)]) + payload[offset:offset + 7])
+             budget -= 1
+ 
+-    def _receive(self):
+-        frame = self._expect_frame()
++    def _receive(self, timeout=3):
++        frame = self._expect_frame(timeout)
+         kind = frame[0] >> 4
+         if kind == 0:
+             return frame[1:1 + frame[0]]
+@@ -146,9 +147,11 @@
+     def raw(self, payload, ident=UDS_PHYSICAL):
+         """Send a request and return the final response, skipping response-pending NRCs."""
+         self._send(bytes(payload), ident)
++        timeout = 3
+         while True:
+-            response = self._receive()
++            response = self._receive(timeout)
+             if response[:1] == b"\x7f" and response[2:3] == bytes([NRC_PENDING]):
++                timeout = P2_STAR_TIMEOUT
+                 continue
+             return response
+ 
+@@ -271,7 +274,8 @@
+         assert control and control[0] == 0x30
+         for i, offset in enumerate(range(6, length, 7)):
+             if i and control[1] and i % control[1] == 0:
+-                assert rx.frame(0x709)[0] == 0x30
++                control = rx.frame(0x709)
++                assert control and control[0] == 0x30, f"no flow control after {i} CFs of {length}"
+             time.sleep(control[2] / 1000)
+             rx.send(0x701, bytes([0x20 | ((i + 1) % 16)]) + payload[offset:offset + 7])
+         first = tx.frame(0x801)

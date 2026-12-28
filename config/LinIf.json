@@ -1,0 +1,44 @@
+{
+  "Class": "LinIf",
+  "MainFunctionPeriod": 10,
+  "SchedMode": "POLLING",
+  "ProcessParity": true,
+  "Networks": [
+    {
+      "Name": "LIN1",
+      "Me": "STM32",
+      "Mode": "master",
+      "Timeout": 100,
+      "TxPdus": [
+        {
+          "Name": "LIN1_UDS_REQ_TX",
+          "Id": "0x3c",
+          "Type": "DIAG_MRF",
+          "Checksum": "classic",
+          "Dlc": 8,
+          "Up": "LinTp"
+        }
+      ],
+      "RxPdus": [
+        {
+          "Name": "LIN1_UDS_RESP_RX",
+          "Id": "0x3d",
+          "Type": "DIAG_SRF",
+          "Checksum": "classic",
+          "Dlc": 8,
+          "Up": "LinTp"
+        }
+      ],
+      "ScheduleTables": [
+        {
+          "Name": "UDS_REQ",
+          "Tables": [{ "Name": "LIN1_UDS_REQ_TX", "Delay": "20" }]
+        },
+        {
+          "Name": "UDS_RESP",
+          "Tables": [{ "Name": "LIN1_UDS_RESP_RX", "Delay": "20" }]
+        }
+      ]
+    }
+  ]
+}

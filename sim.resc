@@ -1,0 +1,18 @@
+mach create "STM32F407"
+machine LoadPlatformDescription @platforms/cpus/stm32f4.repl
+machine LoadPlatformDescriptionFromString "can3: CAN.STMCAN @ sysbus <0x40003400, +0x400>"
+machine LoadPlatformDescriptionFromString """
+linLed: Miscellaneous.LED @ gpioPortD
+gpioPortD:
+    13 -> linLed@0
+"""
+logLevel 3 sysbus.usart2
+macro reset
+"""
+    sysbus LoadELF $ORIGIN/build/reverse.elf
+    cpu VectorTableOffset 0x08000000
+"""
+runMacro $reset
+include $ORIGIN/bridge.py
+startBridge $ORIGIN/nvm.bin
+start

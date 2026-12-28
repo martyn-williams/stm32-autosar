@@ -1,0 +1,48 @@
+{
+  "Class": "PduR",
+  "UsePostBuildConfig": false,
+  "Routines": [
+    {
+      "Name": "Request_RX",
+      "From": "CanTp",
+      "To": "Reverse"
+    },
+    {
+      "Name": "Response_TX",
+      "From": "Reverse",
+      "To": "CanTp"
+    },
+    {
+      "Name": "P2P_RX",
+      "From": "CanTp",
+      "To": "Dcm"
+    },
+    {
+      "Name": "P2A_RX",
+      "From": "CanTp",
+      "To": "Dcm"
+    },
+    {
+      "Name": "P2P_TX",
+      "From": "Dcm",
+      "To": "CanTp"
+    },
+    {
+      "Name": "P2A_TX",
+      "From": "Dcm",
+      "To": "CanTp"
+    },
+    {
+      "Name": "LINGW_RX",
+      "From": "CanTp",
+      "To": "LinTp",
+      "DestBufferSize": 1024
+    },
+    {
+      "Name": "LINGW_TX",
+      "From": "LinTp",
+      "To": "CanTp",
+      "DestBufferSize": 1024
+    }
+  ]
+}

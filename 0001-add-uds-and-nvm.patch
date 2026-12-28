@@ -1,0 +1,1123 @@
+diff -ruN a/bridge.py b/bridge.py
+--- a/bridge.py	2026-12-25 12:59:13.822982225 +1100
++++ b/bridge.py	2026-12-25 13:26:24.261134134 +1100
+@@ -3,14 +3,69 @@
+ import threading
+ import time
+ import os
+-from System import Array, Byte, UInt32
++from System import Array, Byte, Convert, UInt32, UInt64
++from System.IO import File
+ from Antmicro.Renode.Core.CAN import CANMessageFrame
+ 
+-def mc_startBridge():
++# The Fls and Eep ranges of src/Storage.c, including their signature words.
++NVM_BASE = 0x60000000
++NVM_SIZE = 0x5004
++NVM_FLS_SIGNATURE_OFFSET = 0x2000
++
++def start_nvm(path):
++    """fsmcBank1 is RAM in Renode, so mirror the simulated NV memory to a file on the host."""
++    bus = monitor.Machine.SystemBus
++    base = UInt64(NVM_BASE)
++    lock = threading.Lock()
++    saved = [None]
++    failed = [False]
++
++    if File.Exists(path):
++        image = File.ReadAllBytes(path)
++        if image.Length == NVM_SIZE:
++            bus.WriteBytes(image, base)
++            saved[0] = Convert.ToBase64String(image)
++        else:
++            print("Ignoring %s: expected %d bytes, found %d" % (path, NVM_SIZE, image.Length))
++
++    def flush():
++        with lock:
++            image = bus.ReadBytes(base, NVM_SIZE)
++            state = Convert.ToBase64String(image)
++            # Nothing worth saving until the firmware has formatted the memory (Storage.c).
++            if state == saved[0] or image[NVM_FLS_SIGNATURE_OFFSET] == 0:
++                return
++            temporary = path + ".tmp"
++            try:
++                File.WriteAllBytes(temporary, image)
++                if File.Exists(path):
++                    File.Replace(temporary, path, None)
++                else:
++                    File.Move(temporary, path)
++            except Exception as error: # CAN traffic must survive a host file problem
++                if not failed[0]:
++                    print("Cannot save %s, NV memory will be lost on exit: %s" % (path, error))
++                failed[0] = True
++            else:
++                failed[0] = False
++            saved[0] = state
++
++    def poll():
++        while True:
++            time.sleep(0.2)
++            flush()
++
++    t = threading.Thread(target=poll)
++    t.daemon = True
++    t.start()
++    return flush
++
++def mc_startBridge(nvm_path):
+     port = int(os.environ.get("STM_AUTOSAR_BRIDGE_PORT", "29537"))
+     controllers = dict((name, monitor.Machine["sysbus." + name]) for name in ("can1", "can2"))
+     clients = {"can1": set(), "can2": set()}
+     lock = threading.RLock()
++    flush_nvm = start_nvm(os.environ.get("STM_AUTOSAR_NVM_FILE", str(nvm_path)))
+ 
+     def publish(bus, frame, sender=None):
+         data = "".join("%02X" % b for b in frame.Data)
+@@ -29,10 +84,13 @@
+                 except socket.error:
+                     clients[bus].discard(peer)
+ 
++    # NV memory reaches the disk before the frame reporting it is seen by any tester.
+     def can1_tx(frame):
++        flush_nvm()
+         publish("can1", frame)
+ 
+     def can2_tx(frame):
++        flush_nvm()
+         publish("can2", frame)
+ 
+     controllers["can1"].FrameSent += can1_tx
+diff -ruN a/config/CanIf.json b/config/CanIf.json
+--- a/config/CanIf.json	2026-12-25 12:59:13.818764104 +1100
++++ b/config/CanIf.json	2026-12-25 13:15:00.221640513 +1100
+@@ -8,6 +8,16 @@
+           "Name": "Request_RX",
+           "Id": "0x701",
+           "Up": "CanTp"
++        },
++        {
++          "Name": "P2P_RX",
++          "Id": "0x7E0",
++          "Up": "CanTp"
++        },
++        {
++          "Name": "P2A_RX",
++          "Id": "0x7DF",
++          "Up": "CanTp"
+         }
+       ],
+       "TxPdus": [
+@@ -25,6 +35,16 @@
+           "Name": "XCP_ON_CAN_TX",
+           "Id": "0x6f1",
+           "Up": "Xcp"
++        },
++        {
++          "Name": "P2P_TX",
++          "Id": "0x7E8",
++          "Up": "CanTp"
++        },
++        {
++          "Name": "P2A_TX",
++          "Id": "0x7E8",
++          "Up": "CanTp"
+         }
+       ]
+     },
+diff -ruN a/config/CanTp.json b/config/CanTp.json
+--- a/config/CanTp.json	2026-12-25 12:59:13.818030313 +1100
++++ b/config/CanTp.json	2026-12-25 13:15:00.221554294 +1100
+@@ -14,6 +14,15 @@
+       "BS": 2,
+       "RxPduId": "Request_RX",
+       "TxPduId": "Response_TX"
++    },
++    {
++      "Name": "P2P",
++      "STmin": 0,
++      "BS": 8
++    },
++    {
++      "Name": "P2A",
++      "ComType": "FUNCTIONAL"
+     }
+   ],
+   "UseTxConfirmation": true
+diff -ruN a/config/Dcm.json b/config/Dcm.json
+--- a/config/Dcm.json	2026-12-25 12:59:13.818251076 +1100
++++ b/config/Dcm.json	2026-12-25 13:15:00.172202649 +1100
+@@ -22,8 +22,61 @@
+     {
+       "Name": "Default",
+       "Id": "0x01"
++    },
++    {
++      "Name": "Program",
++      "Id": "0x02"
++    },
++    {
++      "Name": "Extended",
++      "Id": "0x03"
+     }
+   ],
+   "Securities": [],
+-  "Services": []
++  "Services": [
++    {
++      "Name": "Session Control",
++      "Id": "0x10",
++      "Access": ["physical", "functional"],
++      "API": "Uds_GetSessionChangePermission"
++    },
++    {
++      "Name": "Read DID",
++      "Id": "0x22",
++      "DIDs": [
++        { "Name": "SoftwareVersion", "Id": "0xF189", "Size": 8, "API": "Uds_ReadSoftwareVersion" },
++        { "Name": "SerialNumber", "Id": "0xF18C", "Size": 16, "API": "Uds_ReadSerialNumber" }
++      ]
++    },
++    {
++      "Name": "Write DID",
++      "Id": "0x2E",
++      "DIDs": [
++        { "Name": "SerialNumber", "Id": "0xF18C", "Size": 16, "API": "Uds_WriteSerialNumber", "Sessions": ["Extended"] }
++      ]
++    },
++    {
++      "Name": "Request Upload",
++      "Id": "0x35",
++      "Sessions": ["Program", "Extended"],
++      "API": "Uds_RequestUpload"
++    },
++    {
++      "Name": "Transfer Data",
++      "Id": "0x36",
++      "Sessions": ["Program", "Extended"],
++      "API": { "Write": "NULL", "Read": "Uds_UploadRead" }
++    },
++    {
++      "Name": "Request Transfer Exit",
++      "Id": "0x37",
++      "Sessions": ["Program", "Extended"],
++      "API": "Uds_RequestTransferExit"
++    },
++    {
++      "Name": "Tester Present",
++      "Id": "0x3E",
++      "Access": ["physical", "functional"]
++    }
++  ]
+ }
+diff -ruN a/config/NvM.json b/config/NvM.json
+--- a/config/NvM.json	2026-12-25 12:59:13.817444466 +1100
++++ b/config/NvM.json	2026-12-25 13:15:00.174143375 +1100
+@@ -1 +1,16 @@
+-{"Class":"NvM","Target":"Fee","Blocks":[{"Name":"EcuState","NumberOfWriteCycles":100000,"Data":[{"Name":"value","Type":"uint8","Default":0}]}]}
++{
++  "Class": "NvM",
++  "Target": "Fee",
++  "Blocks": [
++    {
++      "Name": "EcuState",
++      "NumberOfWriteCycles": 100000,
++      "Data": [{ "Name": "value", "Type": "uint8", "Default": 0 }]
++    },
++    {
++      "Name": "SerialNumber",
++      "NumberOfWriteCycles": 100000,
++      "Data": [{ "Name": "value", "Type": "uint8_n", "Size": 16, "Default": "[0x30] * 16" }]
++    }
++  ]
++}
+diff -ruN a/config/PduR.json b/config/PduR.json
+--- a/config/PduR.json	2026-12-25 12:59:13.817634467 +1100
++++ b/config/PduR.json	2026-12-25 13:15:00.175621594 +1100
+@@ -11,6 +11,26 @@
+       "Name": "Response_TX",
+       "From": "Reverse",
+       "To": "CanTp"
++    },
++    {
++      "Name": "P2P_RX",
++      "From": "CanTp",
++      "To": "Dcm"
++    },
++    {
++      "Name": "P2A_RX",
++      "From": "CanTp",
++      "To": "Dcm"
++    },
++    {
++      "Name": "P2P_TX",
++      "From": "Dcm",
++      "To": "CanTp"
++    },
++    {
++      "Name": "P2A_TX",
++      "From": "Dcm",
++      "To": "CanTp"
+     }
+   ]
+ }
+diff -ruN a/config/README.md b/config/README.md
+--- a/config/README.md	2026-12-25 12:59:13.818128308 +1100
++++ b/config/README.md	2026-12-25 13:22:34.924896536 +1100
+@@ -1,10 +1,27 @@
+ # STM32F4 simulation configuration
+ 
+ These defaults are for the Renode STM32F407 simulation only. The COM networks
+-have no PDUs, and the CanNm, LIN, J1939Tp, DCM, DEM, and XCP route/service
+-tables remain inactive unless their matching hardware and PDU routes are
+-configured. Their timing and sizing defaults make the generated module
+-configuration explicit without creating bus traffic or diagnostic access.
++have no PDUs, and the CanNm, LIN, J1939Tp, DEM, and XCP route/service tables
++remain inactive unless their matching hardware and PDU routes are configured.
++Their timing and sizing defaults make the generated module configuration
++explicit without creating bus traffic.
++
++## UDS
++
++DCM runs on bus0: physical requests on `0x7E0`, functional requests on `0x7DF`
++(single frame only), responses on `0x7E8`. The application callbacks are in
++`src/Uds.c`.
++
++| Service | Function | Sessions |
++| --- | --- | --- |
++| `0x10` | Session control: default `01`, programming `02`, extended `03` | all |
++| `0x3E` | Tester present | all |
++| `0x22 F189` | Read version number | all |
++| `0x22 F18C` | Read serial number | all |
++| `0x2E F18C` | Set serial number: 16 printable ASCII bytes, stored through NvM | extended |
++| `0x35/36/37` | Upload from the firmware image in flash (format `00`) | programming, extended |
++
++SecurityAccess is not configured, so these services are not access protected.
+ 
+ The CSM AES key is a public test vector used only to initialize the crypto
+ primitive. It is not a secret and must never be reused in production. The
+@@ -13,3 +30,6 @@
+ 
+ The flash defaults map the simulated Fee banks into Renode external memory
+ starting at `0x60000000`; they are not physical STM32F4 flash settings.
++`bridge.py` mirrors that memory to `nvm.bin` next to `sim.resc`, which is what
++keeps the serial number across Renode restarts. Delete the file for blank NV
++memory. `STM_AUTOSAR_NVM_FILE` selects a different file.
+diff -ruN a/sim.resc b/sim.resc
+--- a/sim.resc	2026-12-25 12:59:13.822532889 +1100
++++ b/sim.resc	2026-12-25 13:28:44.452562347 +1100
+@@ -1,7 +1,11 @@
+ mach create "STM32F407"
+ machine LoadPlatformDescription @platforms/cpus/stm32f4.repl
+-sysbus LoadELF $ORIGIN/build/reverse.elf
+-cpu VectorTableOffset 0x08000000
++macro reset
++"""
++    sysbus LoadELF $ORIGIN/build/reverse.elf
++    cpu VectorTableOffset 0x08000000
++"""
++runMacro $reset
+ include $ORIGIN/bridge.py
+-startBridge
++startBridge $ORIGIN/nvm.bin
+ start
+diff -ruN a/src/Can_Stm32.c b/src/Can_Stm32.c
+--- a/src/Can_Stm32.c	2026-12-25 12:59:13.819868197 +1100
++++ b/src/Can_Stm32.c	2026-12-25 13:15:20.772335721 +1100
+@@ -22,11 +22,14 @@
+     }
+     volatile Can_Filter *f = CAN_ReceiveRule;
+     f->ulFMReg.val = (14u << 8) | 1;
+-    f->ulFS1Reg = 1u | (1u << 14);
++    /* CAN1 banks: 0 = Reverse request, 1 = UDS physical, 2 = UDS functional. CAN2: bank 14. */
++    f->ulFS1Reg = 7u | (1u << 14);
+     f->ulFReg[0][0] = 0x701u << 21;
++    f->ulFReg[1][0] = 0x7E0u << 21;
++    f->ulFReg[2][0] = 0x7DFu << 21;
+     f->ulFReg[14][0] = (0x809u << 3) | 4u;
+-    f->ulFReg[0][1] = f->ulFReg[14][1] = 0xfffffffe;
+-    f->ulFA1Reg = 1u | (1u << 14);
++    f->ulFReg[0][1] = f->ulFReg[1][1] = f->ulFReg[2][1] = f->ulFReg[14][1] = 0xfffffffe;
++    f->ulFA1Reg = 7u | (1u << 14);
+     f->ulFMReg.val = 14u << 8;
+ }
+ Std_ReturnType Can_SetControllerMode(uint8_t i, Can_ControllerStateType next) {
+@@ -91,6 +94,8 @@
+     if (!pdu->SduLength) return E_NOT_OK;
+     unsigned type = pdu->SduDataPtr[0] >> 4;
+     if (hw->ControllerId == 0 && hw->CanId == 0x701 && type <= 2) return E_OK;
++    if (hw->ControllerId == 0 && hw->CanId == 0x7E0 && type <= 3) return E_OK;
++    if (hw->ControllerId == 0 && hw->CanId == 0x7DF && type == 0) return E_OK; /* functional: SF only */
+     if (hw->ControllerId == 1 && hw->CanId == 0x80000809 && type == 3) return E_OK;
+     return E_NOT_OK;
+ }
+diff -ruN a/src/Storage.c b/src/Storage.c
+--- a/src/Storage.c	2026-12-25 12:59:13.820489417 +1100
++++ b/src/Storage.c	2026-12-25 13:22:34.924979258 +1100
+@@ -3,7 +3,7 @@
+ #include <string.h>
+ 
+ /* Two disjoint ranges of the Renode external memory. The marker preserves
+- * contents across CPU resets during the lifetime of the simulated machine. */
++ * contents across CPU resets; bridge.py keeps them across Renode restarts. */
+ static void prepare(uintptr_t base, size_t size) {
+     uint32_t *signature=(uint32_t *)(base+size);
+     if (*signature != 0x53544d34u) {
+diff -ruN a/src/Uds.c b/src/Uds.c
+--- a/src/Uds.c	1970-01-01 10:00:00.000000000 +1000
++++ b/src/Uds.c	2026-12-25 13:15:20.772449507 +1100
+@@ -0,0 +1,120 @@
++/* Application side of the UDS services configured in config/Dcm.json. */
++#include "Dcm.h"
++#include "Dcm_Priv.h"
++#include "NvM.h"
++#include "NvM_Cfg.h"
++#include <string.h>
++
++#define UDS_SW_VERSION "01.00.00"
++#define UDS_SERIAL_SIZE sizeof(((SerialNumberType *)0)->value)
++#define UDS_FLASH_BASE 0x08000000u
++
++_Static_assert(sizeof(UDS_SW_VERSION) - 1u == 8u, "must match DID 0xF189 Size in config/Dcm.json");
++_Static_assert(UDS_SERIAL_SIZE == 16u, "must match DID 0xF18C Size in config/Dcm.json");
++
++extern SerialNumberType SerialNumber_Ram; /* NvM RAM mirror, loaded by NvM_ReadAll at boot */
++extern uint32_t _data_load, _data, _edata; /* stm32.ld */
++
++static uint8_t previousSerial[UDS_SERIAL_SIZE];
++static uint32_t uploadRemaining;
++
++Std_ReturnType Uds_GetSessionChangePermission(Dcm_SesCtrlType active, Dcm_SesCtrlType next,
++                                              Dcm_NegativeResponseCodeType *nrc) {
++  (void)active;
++  (void)next;
++  (void)nrc;
++  return E_OK;
++}
++
++Std_ReturnType Uds_ReadSoftwareVersion(Dcm_OpStatusType op, uint8_t *data, uint16_t length,
++                                       Dcm_NegativeResponseCodeType *nrc) {
++  (void)op;
++  (void)nrc;
++  memcpy(data, UDS_SW_VERSION, length);
++  return E_OK;
++}
++
++Std_ReturnType Uds_ReadSerialNumber(Dcm_OpStatusType op, uint8_t *data, uint16_t length,
++                                    Dcm_NegativeResponseCodeType *nrc) {
++  (void)op;
++  (void)nrc;
++  memcpy(data, SerialNumber_Ram.value, length);
++  return E_OK;
++}
++
++/* The positive response is only sent once the block has reached NV memory. NvM takes the data from
++ * its RAM mirror, so the previous value is kept to roll the mirror back if the write fails. */
++Std_ReturnType Uds_WriteSerialNumber(Dcm_OpStatusType op, uint8_t *data, uint16_t length,
++                                     Dcm_NegativeResponseCodeType *nrc) {
++  NvM_RequestResultType result = NVM_REQ_NOT_OK;
++
++  if (DCM_CANCEL == op) {
++    return E_OK;
++  }
++  if (DCM_INITIAL == op) {
++    for (uint16_t i = 0u; i < length; i++) {
++      if ((data[i] < 0x20u) || (data[i] > 0x7Eu)) { /* printable ASCII only */
++        *nrc = DCM_E_REQUEST_OUT_OF_RANGE;
++        return E_NOT_OK;
++      }
++    }
++    memcpy(previousSerial, SerialNumber_Ram.value, sizeof(previousSerial));
++    memcpy(SerialNumber_Ram.value, data, length);
++    if (E_OK == NvM_WriteBlock(NVM_BLOCKID_SerialNumber, NULL)) {
++      return DCM_E_PENDING;
++    }
++  } else {
++    (void)NvM_GetErrorStatus(NVM_BLOCKID_SerialNumber, &result);
++    if (NVM_REQ_PENDING == result) {
++      return DCM_E_PENDING;
++    }
++    if (NVM_REQ_OK == result) {
++      return E_OK;
++    }
++  }
++  memcpy(SerialNumber_Ram.value, previousSerial, sizeof(previousSerial));
++  *nrc = DCM_E_GENERAL_PROGRAMMING_FAILURE;
++  return E_NOT_OK;
++}
++
++/* Only the firmware image in internal flash can be uploaded; RAM and NV memory stay private. */
++Std_ReturnType Uds_RequestUpload(Dcm_OpStatusType op, uint8_t format, uint8_t memoryId,
++                                 uint32_t address, uint32_t size, uint32_t *blockLength,
++                                 Dcm_NegativeResponseCodeType *nrc) {
++  uint32_t imageEnd =
++    (uint32_t)&_data_load + ((uint32_t)&_edata - (uint32_t)&_data); /* .data is stored last */
++  (void)op;
++  (void)memoryId;
++  (void)blockLength;
++
++  if ((0u != format) || (0u == size) || (address < UDS_FLASH_BASE) || (address >= imageEnd) ||
++      (size > (imageEnd - address))) {
++    *nrc = DCM_E_REQUEST_OUT_OF_RANGE;
++    return E_NOT_OK;
++  }
++  uploadRemaining = size;
++  return E_OK;
++}
++
++Dcm_ReturnReadMemoryType Uds_UploadRead(Dcm_OpStatusType op, uint8_t memoryId, uint32_t address,
++                                        uint32_t size, Dcm_RequestDataArrayType data,
++                                        Dcm_NegativeResponseCodeType *nrc) {
++  (void)op;
++  (void)memoryId;
++  if (0u == size) { /* everything was already transferred */
++    *nrc = DCM_E_REQUEST_SEQUENCE_ERROR;
++    return DCM_READ_FAILED;
++  }
++  memcpy(data, (const void *)address, size);
++  uploadRemaining -= size;
++  return DCM_READ_OK;
++}
++
++Std_ReturnType Uds_RequestTransferExit(Dcm_OpStatusType op, Dcm_NegativeResponseCodeType *nrc) {
++  (void)op;
++  if (0u != uploadRemaining) {
++    *nrc = DCM_E_REQUEST_SEQUENCE_ERROR;
++    return E_NOT_OK;
++  }
++  return E_OK;
++}
+diff -ruN a/vendor/autoas/infras/diagnostic/Dcm/Dcm_Dsp.c b/vendor/autoas/infras/diagnostic/Dcm/Dcm_Dsp.c
+--- a/vendor/autoas/infras/diagnostic/Dcm/Dcm_Dsp.c	2026-12-25 12:59:12.846792928 +1100
++++ b/vendor/autoas/infras/diagnostic/Dcm/Dcm_Dsp.c	2026-12-25 13:36:17.357408848 +1100
+@@ -640,6 +640,7 @@
+ 
+   if (E_OK == r) {
+     if (DCM_UDT_IDLE_STATE != context->UDTData.State) {
++      r = E_NOT_OK;
+       *nrc = DCM_E_REQUEST_SEQUENCE_ERROR;
+     }
+   }
+@@ -652,8 +653,8 @@
+   }
+ 
+   if (E_OK == r) {
+-    if ((BlockLength > 0xFFFF) && (memorySizeLen <= 2)) {
+-      memorySizeLen = 4;
++    while ((memorySizeLen < 4u) && (0u != (BlockLength >> (8u * memorySizeLen)))) {
++      memorySizeLen++; /* BlockLength must not be truncated */
+     }
+     msgContext->ResData[0] = memorySizeLen << 4; /* lengthFormatIdentifier */
+     for (i = 0u; i < memorySizeLen; i++) {
+diff -ruN a/verify.py b/verify.py
+--- a/verify.py	2026-12-25 12:59:13.823528896 +1100
++++ b/verify.py	2026-12-25 13:28:44.493184850 +1100
+@@ -1,29 +1,76 @@
+-"""Exercise both CAN buses through the same socketcand endpoint as SavvyCAN."""
++"""Exercise both CAN buses through the same socketcand endpoint as SavvyCAN.
++
++Start the simulation (./simulate.command), then run:  python3 verify.py
++
++The serial number of the running simulation is put back when the script ends. The restart tests use
++a private Renode instance and NV memory file, so they do not touch the running simulation.
++
++  --skip-restart     leave out the restart tests (they launch ./simulate.command themselves)
++  --full-upload      upload the whole firmware image (minutes) instead of samples of it
++
++STM_AUTOSAR_SIM overrides the command used to launch the private Renode instance.
++"""
++import argparse
++import os
++import pty
++import signal
+ import socket
++import struct
++import subprocess
++import sys
++import tempfile
++import threading
+ import time
+-import os
++import traceback
++from pathlib import Path
++
++ROOT = Path(__file__).resolve().parent
++PORT = int(os.environ.get("STM_AUTOSAR_BRIDGE_PORT", "29537"))
++RESTART_PORT = PORT + 1
++
++UDS_PHYSICAL, UDS_FUNCTIONAL, UDS_RESPONSE = 0x7E0, 0x7DF, 0x7E8
++DID_VERSION, DID_SERIAL = 0xF189, 0xF18C
++EXPECTED_VERSION = b"01.00.00"
++DEFAULT_SERIAL = b"0" * 16
++DEFAULT, PROGRAMMING, EXTENDED = 0x01, 0x02, 0x03
++NRC_SUBFUNCTION = 0x12
++NRC_LENGTH = 0x13
++NRC_SEQUENCE = 0x24
++NRC_RANGE = 0x31
++NRC_BLOCK_COUNTER = 0x73
++NRC_PENDING = 0x78
++NRC_NOT_IN_SESSION = 0x7F
++
+ 
+ class Bus:
+-    def __init__(self, name):
+-        port = int(os.environ.get("STM_AUTOSAR_BRIDGE_PORT", "29537"))
++    def __init__(self, name, port=PORT):
+         self.sock = socket.create_connection(("127.0.0.1", port), timeout=3)
+         self.sock.setsockopt(socket.IPPROTO_TCP, socket.TCP_NODELAY, 1)
+-        self.stream = self.sock.makefile("rb")
++        self.pending = bytearray()
+         assert self.read() == ["hi"]
+         self.write(f"open {name}")
+         assert self.read() == ["ok"]
+         self.write("rawmode")
+         assert self.read() == ["ok"]
+ 
+-    def read(self):
+-        data = bytearray()
+-        while True:
+-            b = self.stream.read(1)
+-            if b == b">":
+-                return data.decode().strip("< ").split()
+-            if not b:
++    def read(self, timeout=3):
++        """Next bridge message, or None once the timeout expires."""
++        deadline = time.monotonic() + timeout
++        while b">" not in self.pending:
++            remaining = deadline - time.monotonic()
++            if remaining <= 0:
++                return None
++            self.sock.settimeout(remaining)
++            try:
++                chunk = self.sock.recv(4096)
++            except socket.timeout:
++                return None
++            if not chunk:
+                 raise EOFError()
+-            data.extend(b)
++            self.pending += chunk
++        message, _, rest = self.pending.partition(b">")
++        self.pending = bytearray(rest)
++        return message.decode().strip("< ").split()
+ 
+     def write(self, command):
+         self.sock.sendall(f"< {command} >".encode())
+@@ -32,39 +79,506 @@
+         payload = payload.ljust(8, bytes([0x55]))
+         self.write(f"send {ident:X} {len(payload)} " + payload.hex(" "))
+ 
+-    def frame(self, ident):
++    def frame(self, ident, timeout=3):
++        """Next frame with this identifier, or None once the timeout expires."""
++        deadline = time.monotonic() + timeout
++        while True:
++            message = self.read(max(0, deadline - time.monotonic()))
++            if message is None:
++                return None
++            if message[0] == "frame" and int(message[1], 16) == ident:
++                return bytes.fromhex(message[3] if len(message) > 3 else "")
++
++    def close(self):
++        self.sock.close()
++
++
++class UdsError(AssertionError):
++    pass
++
++
++class Uds:
++    """ISO 15765-2 / ISO 14229 tester on bus0."""
++
++    def __init__(self, bus):
++        self.bus = bus
++
++    def _expect_frame(self):
++        frame = self.bus.frame(UDS_RESPONSE)
++        if frame is None:
++            raise UdsError("no response from the ECU")
++        return frame
++
++    def _send(self, payload, ident):
++        if len(payload) <= 7:
++            self.bus.send(ident, bytes([len(payload)]) + payload)
++            return
++        self.bus.send(ident, bytes([0x10 | (len(payload) >> 8), len(payload) & 255]) + payload[:6])
++        control = self._expect_frame()
++        assert control[0] == 0x30, f"expected flow control, got {control.hex(' ')}"
++        budget = control[1]
++        for i, offset in enumerate(range(6, len(payload), 7)):
++            if control[1] and i and budget == 0:
++                control = self._expect_frame()
++                assert control[0] == 0x30, f"expected flow control, got {control.hex(' ')}"
++                budget = control[1]
++            time.sleep(control[2] / 1000)
++            self.bus.send(ident, bytes([0x20 | ((i + 1) % 16)]) + payload[offset:offset + 7])
++            budget -= 1
++
++    def _receive(self):
++        frame = self._expect_frame()
++        kind = frame[0] >> 4
++        if kind == 0:
++            return frame[1:1 + frame[0]]
++        assert kind == 1, f"expected a first frame, got {frame.hex(' ')}"
++        length = ((frame[0] & 15) << 8) | frame[1]
++        result = bytearray(frame[2:])
++        self.bus.send(UDS_PHYSICAL, bytes([0x30, 0, 0]))
++        sequence = 1
++        while len(result) < length:
++            frame = self._expect_frame()
++            assert frame[0] == 0x20 | (sequence % 16), f"bad consecutive frame {frame.hex(' ')}"
++            result += frame[1:]
++            sequence += 1
++        return bytes(result[:length])
++
++    def raw(self, payload, ident=UDS_PHYSICAL):
++        """Send a request and return the final response, skipping response-pending NRCs."""
++        self._send(bytes(payload), ident)
+         while True:
+-            cmd, address, stamp, data = self.read()
+-            if cmd == "frame" and int(address, 16) == ident:
+-                return bytes.fromhex(data)
++            response = self._receive()
++            if response[:1] == b"\x7f" and response[2:3] == bytes([NRC_PENDING]):
++                continue
++            return response
++
++    def ok(self, payload, ident=UDS_PHYSICAL):
++        payload = bytes(payload)
++        response = self.raw(payload, ident)
++        if response[:1] != bytes([payload[0] + 0x40]):
++            raise UdsError(f"{payload[:4].hex(' ')}: expected positive, got {response.hex(' ')}")
++        return response[1:]
++
++    def nrc(self, payload, expected, ident=UDS_PHYSICAL):
++        payload = bytes(payload)
++        response = self.raw(payload, ident)
++        wanted = bytes([0x7F, payload[0], expected])
++        if response != wanted:
++            raise UdsError(f"{payload[:4].hex(' ')}: expected {wanted.hex(' ')}, got {response.hex(' ')}")
++
++    def silent(self, payload, ident, window=0.5):
++        self._send(bytes(payload), ident)
++        frame = self.bus.frame(UDS_RESPONSE, timeout=window)
++        if frame is not None:
++            raise UdsError(f"{bytes(payload).hex(' ')}: expected no response, got {frame.hex(' ')}")
++
++    def session(self, session):
++        response = self.ok([0x10, session])
++        assert response[0] == session and len(response) == 5, response.hex(" ")
++        return response
++
++    def read_did(self, did):
++        response = self.ok(struct.pack(">BH", 0x22, did))
++        assert response[:2] == struct.pack(">H", did), response.hex(" ")
++        return response[2:]
++
++    def write_serial(self, serial):
++        response = self.ok(struct.pack(">BH", 0x2E, DID_SERIAL) + serial)
++        assert response == struct.pack(">H", DID_SERIAL), response.hex(" ")
++
++    def wait_ready(self, timeout=30):
++        deadline = time.monotonic() + timeout
++        while time.monotonic() < deadline:
++            self.bus.send(UDS_PHYSICAL, bytes([2, 0x3E, 0]))
++            frame = self.bus.frame(UDS_RESPONSE, timeout=0.5)
++            if frame is not None and frame[1:3] == bytes([0x7E, 0]):
++                return
++        raise UdsError("the ECU did not answer after boot")
++
++
++def upload_request(address, size, address_format=0x44, data_format=0):
++    address_len, size_len = address_format & 15, address_format >> 4
++    return (bytes([0x35, data_format, address_format]) +
++            (address & (256 ** address_len - 1)).to_bytes(address_len, "big") +
++            size.to_bytes(size_len, "big"))
++
++
++def block_length(response):
++    width = response[0] >> 4
++    assert len(response) == 1 + width, response.hex(" ")
++    return int.from_bytes(response[1:], "big")
++
++
++def upload(uds, address, size):
++    """Run a complete 0x35 / 0x36 / 0x37 sequence and return the data."""
++    maximum = block_length(uds.ok(upload_request(address, size)))
++    assert maximum > 2, f"maxNumberOfBlockLength {maximum}"
++    data = bytearray()
++    counter = 1
++    while len(data) < size:
++        block = uds.ok([0x36, counter])
++        assert block[0] == counter, f"block counter {block[0]} != {counter}"
++        assert 1 < len(block) and len(block) + 1 <= maximum, f"{len(block)} bytes vs max {maximum}"
++        data += block[1:]
++        counter = (counter + 1) & 255
++    uds.nrc([0x36, counter], NRC_SEQUENCE)  # everything was already transferred
++    uds.ok([0x37])
++    assert len(data) == size
++    return bytes(data)
++
++
++def firmware_image():
++    """Bytes the ELF places in flash, as (start address, contents)."""
++    elf = (ROOT / "build/reverse.elf").read_bytes()
++    assert elf[:6] == b"\x7fELF\x01\x01", "expected a 32-bit little-endian ELF"
++    phoff, = struct.unpack_from("<I", elf, 28)
++    phentsize, phnum = struct.unpack_from("<HH", elf, 42)
++    segments = []
++    for i in range(phnum):
++        kind, offset, _, paddr, filesz = struct.unpack_from("<IIIII", elf, phoff + i * phentsize)
++        if kind == 1 and filesz and 0x08000000 <= paddr < 0x20000000:
++            segments.append((paddr, elf[offset:offset + filesz]))
++    segments.sort()
++    start = segments[0][0]
++    image = bytearray()
++    for paddr, data in segments:
++        image += bytes(paddr - start - len(image))
++        image += data
++    return start, bytes(image)
++
++
++def test_reverse(_uds):
++    """Existing service: 0x701 on bus0 comes back reversed on 0x801 on bus1."""
++    rx, tx = Bus("can1"), Bus("can2")
++    try:
++        for length in (1, 7, 8, 20, 120, 4095):
++            assert_reverse(rx, tx, length)
++    finally:
++        rx.close()
++        tx.close()
++
+ 
+-rx, tx = Bus("can1"), Bus("can2")
+-for length in (1, 7, 8, 20, 120, 4095):
++def assert_reverse(rx, tx, length):
+     payload = bytes((i * 37 + 255) % 256 for i in range(length))
+     if length <= 7:
+         rx.send(0x701, bytes([length]) + payload)
+         frame = tx.frame(0x801)
+-        assert frame[0] == length
+-        result = frame[1:1+length]
++        assert frame and frame[0] == length
++        result = frame[1:1 + length]
+     else:
+         rx.send(0x701, bytes([0x10 | (length >> 8), length & 255]) + payload[:6])
+         control = rx.frame(0x709)
+-        assert control[0] == 0x30
++        assert control and control[0] == 0x30
+         for i, offset in enumerate(range(6, length, 7)):
+             if i and control[1] and i % control[1] == 0:
+                 assert rx.frame(0x709)[0] == 0x30
+             time.sleep(control[2] / 1000)
+-            rx.send(0x701, bytes([0x20 | ((i+1) % 16)]) + payload[offset:offset+7])
++            rx.send(0x701, bytes([0x20 | ((i + 1) % 16)]) + payload[offset:offset + 7])
+         first = tx.frame(0x801)
+-        assert first[:2] == bytes([0x10 | (length >> 8), length & 255])
++        assert first and first[:2] == bytes([0x10 | (length >> 8), length & 255])
+         result = first[2:]
+         tx.send(0x80000809, bytes([0x30, 0, 1]))
+         seq = 1
+         while len(result) < length:
+             frame = tx.frame(0x801)
+-            assert frame[0] == 0x20 | (seq % 16)
++            assert frame and frame[0] == 0x20 | (seq % 16)
+             result += frame[1:]
+             seq += 1
+         result = result[:length]
+     assert result == payload[::-1], (payload, result)
+-    print(f"PASS {length} bytes: {result[:12].hex(' ')}", flush=True)
++
++
++def test_session_control(uds):
++    for session in (PROGRAMMING, EXTENDED, DEFAULT):
++        response = uds.session(session)
++        p2, p2_star = struct.unpack(">HH", response[1:])
++        assert (p2, p2_star) == (50, 500), f"P2={p2} P2*={p2_star}"
++    uds.nrc([0x10, 0x60], NRC_SUBFUNCTION)
++    uds.nrc([0x10], NRC_LENGTH)
++    uds.nrc([0x10, DEFAULT, 0], NRC_LENGTH)
++    uds.silent([0x10, 0x80 | DEFAULT], UDS_PHYSICAL)  # suppressPosRspMsgIndicationBit
++
++
++def test_session_timeout(uds):
++    """S3 counts in simulated time, which can run slower than the wall clock: measure it first."""
++    serial = uds.read_did(DID_SERIAL)
++    write_serial = struct.pack(">BH", 0x2E, DID_SERIAL) + serial
++    survived = 0
++    for idle in (3, 6, 12, 24, 48, 96):
++        uds.session(EXTENDED)
++        time.sleep(idle)
++        response = uds.raw(write_serial)
++        if response == bytes([0x7F, 0x2E, NRC_RANGE]):  # back in the default session
++            break
++        assert response[:1] == b"\x6e", response.hex(" ")
++        survived = idle
++    else:
++        raise UdsError("the extended session never timed out")
++    assert survived, f"the extended session timed out within {idle} s"
++
++    # TesterPresent keeps the session alive for longer than the idle time that ended it above.
++    uds.session(EXTENDED)
++    deadline = time.monotonic() + 1.5 * idle
++    while time.monotonic() < deadline:
++        time.sleep(0.4 * survived)
++        uds.ok([0x3E, 0])
++        time.sleep(0.4 * survived)
++        uds.silent([0x3E, 0x80], UDS_FUNCTIONAL, window=0.05)
++    uds.write_serial(serial)
++    uds.session(DEFAULT)
++
++
++def test_functional_addressing(uds):
++    assert uds.ok([0x10, EXTENDED], UDS_FUNCTIONAL)[0] == EXTENDED
++    uds.silent([0x3E, 0x80], UDS_FUNCTIONAL)
++    uds.silent([0x10, 0x60], UDS_FUNCTIONAL)  # unsupported: functional requests stay silent
++    assert uds.ok([0x10, DEFAULT], UDS_FUNCTIONAL)[0] == DEFAULT
++    uds.bus.send(UDS_FUNCTIONAL, bytes([0x10, 8, 0x2E, 0xF1, 0x8C, 0, 0, 0]))  # no segmented requests
++    assert uds.bus.frame(UDS_RESPONSE, timeout=0.5) is None
++
++
++def test_read_version(uds):
++    for session in (DEFAULT, EXTENDED):
++        uds.session(session)
++        version = uds.read_did(DID_VERSION)
++        assert version == EXPECTED_VERSION, version
++    uds.session(DEFAULT)
++    uds.nrc([0x22, 0x12, 0x34], NRC_RANGE)
++    uds.nrc([0x22, 0xF1], NRC_LENGTH)
++    uds.nrc(struct.pack(">BH", 0x2E, DID_VERSION) + EXPECTED_VERSION, NRC_RANGE)  # read only
++
++
++def test_serial_number(uds):
++    first, second = b"VERIFY-SN-000001", b"VERIFY-SN-000002"
++    uds.session(EXTENDED)
++    uds.write_serial(first)
++    assert uds.read_did(DID_SERIAL) == first
++    uds.write_serial(second)
++    uds.write_serial(second)  # unchanged data is not an error
++    assert uds.read_did(DID_SERIAL) == second
++    uds.session(DEFAULT)
++    assert uds.read_did(DID_SERIAL) == second, "readable in the default session"
++    uds.nrc(struct.pack(">BH", 0x2E, DID_SERIAL) + first, NRC_RANGE)  # writing needs extended
++    uds.session(PROGRAMMING)
++    uds.nrc(struct.pack(">BH", 0x2E, DID_SERIAL) + first, NRC_RANGE)
++    uds.session(EXTENDED)
++    bad = struct.pack(">BH", 0x2E, DID_SERIAL)
++    uds.nrc(bad + first[:-1], NRC_LENGTH)
++    uds.nrc(bad + first + b"X", NRC_LENGTH)
++    uds.nrc(bad + first[:-1] + b"\x00", NRC_RANGE)  # not printable ASCII
++    uds.nrc(struct.pack(">BH", 0x2E, 0x1234) + first, NRC_RANGE)
++    assert uds.read_did(DID_SERIAL) == second, "a rejected write must not change the serial"
++    uds.session(DEFAULT)
++
++
++def test_upload(uds, full=False):
++    start, image = firmware_image()
++    end = start + len(image)
++    uds.session(DEFAULT)
++    uds.nrc(upload_request(start, 16), NRC_NOT_IN_SESSION)
++    uds.nrc([0x36, 1], NRC_NOT_IN_SESSION)
++    uds.nrc([0x37], NRC_NOT_IN_SESSION)
++
++    uds.session(EXTENDED)
++    assert upload(uds, start, 1600) == image[:1600], "image start differs from the ELF"
++    assert upload(uds, end - 700, 700) == image[-700:], "image end differs from the ELF"
++    if full:
++        assert upload(uds, start, len(image)) == image, "full image differs from the ELF"
++    uds.session(PROGRAMMING)
++    assert upload(uds, start + 64, 8) == image[64:72], "upload in the programming session"
++
++    uds.session(EXTENDED)
++    for address, size in ((start - 4, 16), (end, 1), (end - 4, 5), (0x20000000, 16),
++                          (0x60000000, 16), (0xFFFFFFF0, 0x20), (start, 0), (start, 0xFFFFFFFF)):
++        uds.nrc(upload_request(address, size), NRC_RANGE)
++    uds.nrc(upload_request(start, 16, data_format=0x11), NRC_RANGE)  # no compression/encryption
++    uds.nrc([0x35, 0, 0x44, 0x08, 0, 0, 0], NRC_LENGTH)
++    uds.nrc([0x35, 0, 0x00, 0x08, 0], NRC_RANGE)
++
++    uds.nrc([0x36, 1], NRC_SEQUENCE)  # no transfer active
++    uds.nrc([0x37], NRC_SEQUENCE)
++
++    # maxNumberOfBlockLength must not be truncated by a short memorySize format
++    maximum = block_length(uds.ok(upload_request(start, 32, address_format=0x14)))
++    assert maximum == 576, f"maxNumberOfBlockLength={maximum}"
++    assert uds.ok([0x36, 1])[1:] == image[:32]
++    uds.ok([0x37])
++
++    block_length(uds.ok(upload_request(start, 1200)))
++    uds.nrc(upload_request(start + 256, 16), NRC_SEQUENCE)  # active: must not be disturbed
++    uds.nrc([0x36, 2], NRC_BLOCK_COUNTER)
++    uds.nrc([0x36, 1, 0], NRC_LENGTH)
++    first = uds.ok([0x36, 1])
++    uds.nrc([0x37], NRC_SEQUENCE)  # data is still outstanding
++    assert first[1:] == image[:len(first) - 1], "a rejected request changed the active transfer"
++    uds.session(EXTENDED)  # a session change aborts the transfer
++    uds.nrc([0x36, 2], NRC_SEQUENCE)
++    uds.session(DEFAULT)
++
++
++def test_traffic_mix(uds):
++    """Reverse traffic shares bus0 with UDS: neither must disturb the other."""
++    rx, tx = Bus("can1"), Bus("can2")
++    failures = []
++
++    def reverse():
++        try:
++            for _ in range(3):
++                assert_reverse(rx, tx, 120)
++        except BaseException as error:
++            failures.append(error)
++
++    thread = threading.Thread(target=reverse)
++    thread.start()
++    try:
++        start, image = firmware_image()
++        uds.session(EXTENDED)
++        while thread.is_alive():
++            assert uds.read_did(DID_VERSION) == EXPECTED_VERSION
++            assert upload(uds, start, 300) == image[:300]
++    finally:
++        thread.join()
++        rx.close()
++        tx.close()
++    if failures:
++        raise failures[0]
++    uds.session(DEFAULT)
++
++
++class PrivateSimulation:
++    """A Renode instance of its own, stopped with SIGKILL to model a power cut."""
++
++    def __init__(self, nvm_file):
++        self.nvm_file = nvm_file
++        self.process = None
++
++    def __enter__(self):
++        command = os.environ.get("STM_AUTOSAR_SIM", str(ROOT / "simulate.command"))
++        env = dict(os.environ, STM_AUTOSAR_BRIDGE_PORT=str(RESTART_PORT),
++                   STM_AUTOSAR_NVM_FILE=str(self.nvm_file))
++        self.terminal, slave = pty.openpty()  # Renode's --console needs a terminal
++        self.process = subprocess.Popen([command], cwd=ROOT, env=env, stdin=slave, stdout=slave,
++                                        stderr=slave, start_new_session=True)
++        os.close(slave)
++        threading.Thread(target=self._drain, args=(self.terminal,), daemon=True).start()
++        deadline = time.monotonic() + 120
++        while True:
++            try:
++                self.bus = Bus("can1", RESTART_PORT)
++                break
++            except OSError:
++                if time.monotonic() > deadline or self.process.poll() is not None:
++                    self.__exit__()
++                    raise UdsError(f"could not start the simulation with {command}")
++                time.sleep(0.5)
++        self.uds = Uds(self.bus)
++        self.uds.wait_ready()
++        return self.uds
++
++    def monitor(self, command):
++        os.write(self.terminal, command.encode() + b"\n")
++
++    @staticmethod
++    def _drain(fd):
++        try:
++            while os.read(fd, 4096):
++                pass
++        except OSError:
++            pass
++
++    def __exit__(self, *_):
++        try:
++            os.killpg(self.process.pid, signal.SIGKILL)
++        except ProcessLookupError:
++            pass
++        self.process.wait()
++        # The port must be free before the next instance starts.
++        for _ in range(40):
++            try:
++                socket.create_connection(("127.0.0.1", RESTART_PORT), timeout=0.2).close()
++                time.sleep(0.25)
++            except OSError:
++                break
++
++
++def test_restart(_uds):
++    """The serial number survives killing and relaunching Renode, also after Fee bank swaps."""
++    with tempfile.TemporaryDirectory() as folder:
++        nvm = Path(folder) / "nvm.bin"
++        with PrivateSimulation(nvm) as uds:
++            assert uds.read_did(DID_SERIAL) == DEFAULT_SERIAL, "blank NV memory gives the default"
++            uds.session(EXTENDED)
++            uds.write_serial(b"RESTART-TEST-001")
++        with PrivateSimulation(nvm) as uds:
++            serial = uds.read_did(DID_SERIAL)
++            assert serial == b"RESTART-TEST-001", f"after the first restart: {serial}"
++            uds.ok([0x10, EXTENDED])
++            for i in range(300):  # several times the capacity of one 4 KiB Fee bank
++                uds.write_serial(b"RESTART-TEST-%03d" % (i % 1000))
++                uds.ok([0x3E, 0])
++        simulation = PrivateSimulation(nvm)
++        with simulation as uds:
++            serial = uds.read_did(DID_SERIAL)
++            assert serial == b"RESTART-TEST-299", f"after the bank swaps: {serial}"
++            uds.session(EXTENDED)
++            simulation.monitor("machine Reset")
++            time.sleep(1)
++            uds.wait_ready()
++            response = uds.raw(struct.pack(">BH", 0x2E, DID_SERIAL) + b"RESTART-TEST-300")
++            assert response == bytes([0x7F, 0x2E, NRC_RANGE]), "machine Reset enters default session"
++            serial = uds.read_did(DID_SERIAL)
++            assert serial == b"RESTART-TEST-299", f"after machine Reset: {serial}"
++
++
++def main():
++    parser = argparse.ArgumentParser(description=__doc__,
++                                     formatter_class=argparse.RawDescriptionHelpFormatter)
++    parser.add_argument("--skip-restart", action="store_true")
++    parser.add_argument("--full-upload", action="store_true")
++    options = parser.parse_args()
++
++    bus = Bus("can1")
++    uds = Uds(bus)
++    uds.wait_ready()
++    uds.session(DEFAULT)
++    original_serial = uds.read_did(DID_SERIAL)
++
++    tests = [
++        ("reverse 0x701 -> 0x801", test_reverse),
++        ("session control", test_session_control),
++        ("session timeout and tester present", test_session_timeout),
++        ("functional addressing", test_functional_addressing),
++        ("read version number", test_read_version),
++        ("set/get serial number", test_serial_number),
++        ("data upload", lambda u: test_upload(u, options.full_upload)),
++        ("UDS and reverse traffic together", test_traffic_mix),
++    ]
++    if not options.skip_restart:
++        tests.append(("serial number after Renode restart", test_restart))
++
++    failed = 0
++    for name, test in tests:
++        started = time.monotonic()
++        try:
++            test(uds)
++            print(f"PASS {name} ({time.monotonic() - started:.1f}s)", flush=True)
++        except Exception:
++            failed += 1
++            print(f"FAIL {name}", flush=True)
++            traceback.print_exc()
++            try:  # let the next test start from a known state
++                uds.bus.frame(UDS_RESPONSE, timeout=1)
++                uds.ok([0x10, DEFAULT])
++            except Exception:
++                pass
++
++    uds.session(EXTENDED)
++    uds.write_serial(original_serial)
++    uds.session(DEFAULT)
++    bus.close()
++    print(f"{len(tests) - failed}/{len(tests)} passed", flush=True)
++    return 1 if failed else 0
++
++
++if __name__ == "__main__":
++    sys.exit(main())

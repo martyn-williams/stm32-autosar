@@ -1,0 +1,380 @@
+diff --git a/infras/communication/CanTp/CanTp.c b/infras/communication/CanTp/CanTp.c
+index 77dc3af..48bc588 100644
+--- a/infras/communication/CanTp/CanTp.c
++++ b/infras/communication/CanTp/CanTp.c
+@@ -241,6 +241,7 @@ static void CanTp_SendFC(PduIdType rxPduId, uint8_t flowStatus) {
+     context->State = CANTP_RESEND_FC_OVFLW;
+   }
+ #else
++  context->BS = config->BS; /* also when the FC has to be resent later */
+   r = CanIf_Transmit(config->CanIfTxPduId, &context->PduInfo);
+   if (E_OK == r) {
+     STD_TOPIC_ISOTP(rxPduId, FALSE, CanIf_CanTpGetTxCanId(config->CanIfTxPduId),
+@@ -259,7 +260,6 @@ static void CanTp_SendFC(PduIdType rxPduId, uint8_t flowStatus) {
+       CanTp_ResetToIdle(context);
+ #endif
+     }
+-    context->BS = config->BS;
+   } else {
+     CanTpSetAlarm(config->N_As);
+     if (CANTP_N_PCI_CTS == flowStatus) {
+diff --git a/infras/communication/LinIf/LinIf.c b/infras/communication/LinIf/LinIf.c
+index 0f29753..d88bd79 100644
+--- a/infras/communication/LinIf/LinIf.c
++++ b/infras/communication/LinIf/LinIf.c
+@@ -102,6 +102,12 @@ static void LinIf_CheckEntry(uint8_t channel) {
+     }
+   }
+ 
++  if ((LIN_RX_NO_RESPONSE == status) || (LIN_RX_ERROR == status) || (LIN_TX_ERROR == status) ||
++      (LIN_TX_HEADER_ERROR == status)) {
++    /* the frame is over: a schedule switch only happens when the channel is idle */
++    context->Status = LINIF_STATUS_IDLE;
++  }
++
+   if (result != LINIF_R_NOT_OK) {
+     ASLOG(LINIF, ("%d: TX done with result %d\n", channel, result));
+     (void)entry->Callback(channel, &context->Frame, result);
+diff --git a/infras/communication/PduR/PduR.c b/infras/communication/PduR/PduR.c
+index 8f5b6a9..c7c78be 100644
+--- a/infras/communication/PduR/PduR.c
++++ b/infras/communication/PduR/PduR.c
+@@ -289,7 +289,10 @@ BufReq_ReturnType PduR_GwStartOfReception(PduIdType pathId, const PduInfoType *i
+   ASLOG(PDUR, ("PduR_GwStartOfReception %d\n", pathId));
+   if (NULL != RoutingPath->DestTxBufferRef) {
+     buffer = RoutingPath->DestTxBufferRef;
+-    if ((NULL != RoutingPath->GwBuffer) && (RoutingPath->GwBufferSize >= tpSduLength)) {
++    if (buffer->Data == RoutingPath->GwBuffer && NULL != buffer->Data) {
++      /* the static buffer still holds a transfer that is not finished */
++      ret = BUFREQ_E_BUSY;
++    } else if ((NULL != RoutingPath->GwBuffer) && (RoutingPath->GwBufferSize >= tpSduLength)) {
+       buffer->Data = RoutingPath->GwBuffer;
+       buffer->Size = tpSduLength;
+       buffer->Index = 0;
+@@ -397,6 +400,9 @@ void PduR_GwRxIndication(PduIdType pathId, Std_ReturnType result) {
+         buffer->Data = NULL;
+       }
+ #endif
++      if (buffer->Data == RoutingPath->GwBuffer) {
++        buffer->Data = NULL; /* failed: release the static buffer */
++      }
+     }
+   }
+ }
+diff --git a/infras/communication/PduR/PduR_Priv.h b/infras/communication/PduR/PduR_Priv.h
+index 0dbfbf5..4e0c5fd 100644
+--- a/infras/communication/PduR/PduR_Priv.h
++++ b/infras/communication/PduR/PduR_Priv.h
+@@ -31,6 +31,7 @@ typedef enum {
+   PDUR_MODULE_SECOC,
+   PDUR_MODULE_COM,
+   PDUR_MODULE_DCM,
++  PDUR_MODULE_REVERSE,
+   PDUR_MODULE_MIRROR,
+ } PduR_ModuleType;
+ 
+diff --git a/infras/communication/Xcp/Xcp_DspStd.c b/infras/communication/Xcp/Xcp_DspStd.c
+index 55aff09..fd08682 100644
+--- a/infras/communication/Xcp/Xcp_DspStd.c
++++ b/infras/communication/Xcp/Xcp_DspStd.c
+@@ -62,8 +62,10 @@ Std_ReturnType Xcp_DspDisconnect(Xcp_MsgContextType *msgContext,
+   context->ActiveChannel = XCP_INVALID_CHL;
+   context->LockedResource = XCP_RES_MASK; /* lock all resource again */
+   context->RequestResource = 0;
++#ifdef XCP_USE_SERVICE_PGM_PROGRAM_START
+ #ifdef XCP_USE_SERVICE_PGM_PROGRAM_START
+   context->PgmFlags = 0;
++#endif
+ #endif
+   return ret;
+ }
+diff --git a/infras/diagnostic/Dcm/Dcm_Dsp.c b/infras/diagnostic/Dcm/Dcm_Dsp.c
+index c14f110..126cc63 100644
+--- a/infras/diagnostic/Dcm/Dcm_Dsp.c
++++ b/infras/diagnostic/Dcm/Dcm_Dsp.c
+@@ -640,6 +640,7 @@ Std_ReturnType Dcm_DspRequestUpload(Dcm_MsgContextType *msgContext,
+ 
+   if (E_OK == r) {
+     if (DCM_UDT_IDLE_STATE != context->UDTData.State) {
++      r = E_NOT_OK;
+       *nrc = DCM_E_REQUEST_SEQUENCE_ERROR;
+     }
+   }
+@@ -652,8 +653,8 @@ Std_ReturnType Dcm_DspRequestUpload(Dcm_MsgContextType *msgContext,
+   }
+ 
+   if (E_OK == r) {
+-    if ((BlockLength > 0xFFFF) && (memorySizeLen <= 2)) {
+-      memorySizeLen = 4;
++    while ((memorySizeLen < 4u) && (0u != (BlockLength >> (8u * memorySizeLen)))) {
++      memorySizeLen++; /* BlockLength must not be truncated */
+     }
+     msgContext->ResData[0] = memorySizeLen << 4; /* lengthFormatIdentifier */
+     for (i = 0u; i < memorySizeLen; i++) {
+diff --git a/infras/diagnostic/Det/Det.c b/infras/diagnostic/Det/Det.c
+index 8baaea2..055b111 100644
+--- a/infras/diagnostic/Det/Det.c
++++ b/infras/diagnostic/Det/Det.c
+@@ -16,7 +16,19 @@
+ /* ================================ [ FUNCTIONS ] ============================================== */
+ Std_ReturnType Det_ReportError(uint16_t moduleId, uint8_t instanceId, uint8_t apiId,
+                                uint8_t errorId) {
++  extern volatile uint32_t Det_ErrorCount, Det_LastModuleApiError;
++  ++Det_ErrorCount;
++  Det_LastModuleApiError = ((uint32_t)moduleId << 16) | ((uint32_t)apiId << 8) | errorId;
+   ASLOG(DET, ("Module %" PRIu16 " Instance %02" PRIx8 "h Api %02" PRIx8 "h Error %02" PRIx8 "h\n",
+               moduleId, instanceId, apiId, errorId));
+   return E_OK;
+ }
++
++#include "Det.h"
++volatile uint32_t Det_ErrorCount;
++volatile uint32_t Det_LastModuleApiError;
++void Det_Init(const Det_ConfigType *config) {
++  (void)config;
++  Det_ErrorCount = 0;
++  Det_LastModuleApiError = 0;
++}
+diff --git a/infras/system/EcuM/EcuM_Callout.c b/infras/system/EcuM/EcuM_Callout.c
+index ce0dc62..4efd46f 100644
+--- a/infras/system/EcuM/EcuM_Callout.c
++++ b/infras/system/EcuM/EcuM_Callout.c
+@@ -22,6 +22,7 @@
+ /* ================================ [ TYPES     ] ============================================== */
+ /* ================================ [ DECLARES  ] ============================================== */
+ extern const EcuM_ConfigType EcuM_Config;
++extern void Boot_Completed(const char *module);
+ /* ================================ [ DATAS     ] ============================================== */
+ /* ================================ [ LOCALS    ] ============================================== */
+ /* ================================ [ FUNCTIONS ] ============================================== */
+@@ -55,6 +56,7 @@ void EcuM_AL_DriverInitZero(void) {
+   for (i = 0; i < EcuM_Config.NumOfZero; i++) {
+     pInitItem = &EcuM_Config.DriverInitListZero[i];
+     pInitItem->InitFnc(pInitItem->Config);
++    if (pInitItem->Name) Boot_Completed(pInitItem->Name);
+   }
+ 
+ #ifdef USE_DEM
+@@ -69,6 +71,7 @@ void EcuM_AL_DriverInitOne(void) {
+   for (i = 0; i < EcuM_Config.NumOfOne; i++) {
+     pInitItem = &EcuM_Config.DriverInitListOne[i];
+     pInitItem->InitFnc(pInitItem->Config);
++    if (pInitItem->Name) Boot_Completed(pInitItem->Name);
+   }
+ }
+ 
+@@ -91,6 +94,7 @@ void EcuM_AL_DriverInitTwo(void) {
+   for (i = 0; i < EcuM_Config.NumOfTwo; i++) {
+     pInitItem = &EcuM_Config.DriverInitListTwo[i];
+     pInitItem->InitFnc(pInitItem->Config);
++    if (pInitItem->Name) Boot_Completed(pInitItem->Name);
+   }
+ }
+ 
+diff --git a/infras/system/EcuM/EcuM_Priv.h b/infras/system/EcuM/EcuM_Priv.h
+index adcd0dc..f082636 100644
+--- a/infras/system/EcuM/EcuM_Priv.h
++++ b/infras/system/EcuM/EcuM_Priv.h
+@@ -18,6 +18,7 @@ typedef void (*EcuM_DriverMainFncType)(void);
+ typedef struct {
+   EcuM_DriverInitFncType InitFnc;
+   const void *Config;
++  const char *Name;
+ } EcuM_DriverInitItemType;
+ 
+ typedef struct {
+diff --git a/infras/system/EcuM/config/EcuM_Cfg.c b/infras/system/EcuM/config/EcuM_Cfg.c
+index a7b271e..2972a13 100644
+--- a/infras/system/EcuM/config/EcuM_Cfg.c
++++ b/infras/system/EcuM/config/EcuM_Cfg.c
+@@ -1,3 +1,4 @@
++#include "Det.h"
+ /**
+  * SSAS - Simple Smart Automotive Software
+  * Copyright (C) 2024 Parai Wang <parai@foxmail.com>
+@@ -22,78 +23,81 @@ static void Dummy_Init(const void *config) {
+ static void Dummy_MainFunction(void) {
+ }
+ static const EcuM_DriverInitItemType EcuM_DriverInitListZero[] = {
++#ifdef USE_DET
++  {(EcuM_DriverInitFncType)Det_Init, NULL, "Det"},
++#endif
+ #ifdef USE_MCU
+-  {(EcuM_DriverInitFncType)Mcu_Init, NULL},
++  {(EcuM_DriverInitFncType)Mcu_Init, NULL, "Mcu"},
+ #endif
+ #ifdef USE_PORT
+-  {(EcuM_DriverInitFncType)Port_Init, NULL},
++  {(EcuM_DriverInitFncType)Port_Init, NULL, "Port"},
+ #endif
+ #ifdef USE_CAN
+-  {(EcuM_DriverInitFncType)Can_Init, NULL},
++  {(EcuM_DriverInitFncType)Can_Init, NULL, "Can"},
+ #endif
+ #ifdef USE_LINIF
+-  {(EcuM_DriverInitFncType)Lin_Init, NULL},
++  {(EcuM_DriverInitFncType)Lin_Init, NULL, "Lin"},
+ #endif
+ #ifdef USE_EEP
+-  {(EcuM_DriverInitFncType)Eep_Init, NULL},
++  {(EcuM_DriverInitFncType)Eep_Init, NULL, "Eep"},
+ #endif
+ #ifdef USE_FLS
+-  {(EcuM_DriverInitFncType)Fls_Init, NULL},
++  {(EcuM_DriverInitFncType)Fls_Init, NULL, "Fls"},
+ #endif
+   {Dummy_Init, NULL},
+ };
+ 
+ static const EcuM_DriverInitItemType EcuM_DriverInitListOne[] = {
+ #ifdef USE_CANIF
+-  {(EcuM_DriverInitFncType)CanIf_Init, NULL},
++  {(EcuM_DriverInitFncType)CanIf_Init, NULL, "CanIf"},
+ #endif
+ #ifdef USE_CANTP
+-  {(EcuM_DriverInitFncType)CanTp_Init, NULL},
++  {(EcuM_DriverInitFncType)CanTp_Init, NULL, "CanTp"},
+ #endif
+ #ifdef USE_OSEKNM
+-  {(EcuM_DriverInitFncType)OsekNm_Init, NULL},
++  {(EcuM_DriverInitFncType)OsekNm_Init, NULL, "OsekNm"},
+ #endif
+ #ifdef USE_CANNM
+-  {(EcuM_DriverInitFncType)CanNm_Init, NULL},
++  {(EcuM_DriverInitFncType)CanNm_Init, NULL, "CanNm"},
+ #endif
+ #if defined(USE_NM) && defined(USE_COMM)
+-  {(EcuM_DriverInitFncType)Nm_Init, NULL},
++  {(EcuM_DriverInitFncType)Nm_Init, NULL, "Nm"},
+ #endif
+ #ifdef USE_CANTSYN
+-  {(EcuM_DriverInitFncType)CanTSyn_Init, NULL},
++  {(EcuM_DriverInitFncType)CanTSyn_Init, NULL, "CanTSyn"},
+ #endif
+ #ifdef USE_CANSM
+-  {(EcuM_DriverInitFncType)CanSM_Init, NULL},
++  {(EcuM_DriverInitFncType)CanSM_Init, NULL, "CanSM"},
+ #endif
+ #ifdef USE_XCP
+-  {(EcuM_DriverInitFncType)Xcp_Init, NULL},
++  {(EcuM_DriverInitFncType)Xcp_Init, NULL, "Xcp"},
+ #endif
+ #ifdef USE_J1939TP
+-  {(EcuM_DriverInitFncType)J1939Tp_Init, NULL},
++  {(EcuM_DriverInitFncType)J1939Tp_Init, NULL, "J1939Tp"},
+ #endif
+ #ifdef USE_LINIF
+-  {(EcuM_DriverInitFncType)LinIf_Init, NULL},
++  {(EcuM_DriverInitFncType)LinIf_Init, NULL, "LinIf"},
+ #endif
+ #ifdef USE_LINTP
+-  {(EcuM_DriverInitFncType)LinTp_Init, NULL},
++  {(EcuM_DriverInitFncType)LinTp_Init, NULL, "LinTp"},
+ #endif
+ #ifdef USE_PDUR
+-  {(EcuM_DriverInitFncType)PduR_Init, NULL},
++  {(EcuM_DriverInitFncType)PduR_Init, NULL, "PduR"},
+ #endif
+ #ifdef USE_COM
+-  {(EcuM_DriverInitFncType)Com_Init, NULL},
++  {(EcuM_DriverInitFncType)Com_Init, NULL, "Com"},
+ #endif
+ #ifdef USE_COMM
+-  {(EcuM_DriverInitFncType)ComM_Init, NULL},
++  {(EcuM_DriverInitFncType)ComM_Init, NULL, "ComM"},
+ #endif
+ #ifdef USE_EA
+-  {(EcuM_DriverInitFncType)Ea_Init, NULL},
++  {(EcuM_DriverInitFncType)Ea_Init, NULL, "Ea"},
+ #endif
+ #ifdef USE_FEE
+-  {(EcuM_DriverInitFncType)Fee_Init, NULL},
++  {(EcuM_DriverInitFncType)Fee_Init, NULL, "Fee"},
+ #endif
+ #ifdef USE_NVM
+-  {(EcuM_DriverInitFncType)NvM_Init, NULL},
++  {(EcuM_DriverInitFncType)NvM_Init, NULL, "NvM"},
+ #endif
+   {Dummy_Init, NULL},
+ };
+@@ -101,43 +105,43 @@ static const EcuM_DriverInitItemType EcuM_DriverInitListOne[] = {
+ static const EcuM_DriverInitItemType EcuM_DriverInitListTwo[] = {
+ /* DEM and DCM use NvM, so must be initialized after NvM */
+ #ifdef USE_DEM
+-  {(EcuM_DriverInitFncType)Dem_Init, NULL},
++  {(EcuM_DriverInitFncType)Dem_Init, NULL, "Dem"},
+ #endif
+ #ifdef USE_DCM
+-  {(EcuM_DriverInitFncType)Dcm_Init, NULL},
++  {(EcuM_DriverInitFncType)Dcm_Init, NULL, "Dcm"},
+ #endif
+ #if defined(USE_TCPIP) || defined(USE_SOAD)
+-  {(EcuM_DriverInitFncType)TcpIp_Init, NULL},
++  {(EcuM_DriverInitFncType)TcpIp_Init, NULL, "TcpIp"},
+ #endif
+ #ifdef USE_SOAD
+-  {(EcuM_DriverInitFncType)SoAd_Init, NULL},
++  {(EcuM_DriverInitFncType)SoAd_Init, NULL, "SoAd"},
+ #endif
+ #ifdef USE_DOIP
+-  {(EcuM_DriverInitFncType)DoIP_Init, NULL},
++  {(EcuM_DriverInitFncType)DoIP_Init, NULL, "DoIP"},
+ #endif
+ #ifdef USE_SD
+-  {(EcuM_DriverInitFncType)Sd_Init, NULL},
++  {(EcuM_DriverInitFncType)Sd_Init, NULL, "Sd"},
+ #endif
+ #ifdef USE_SOMEIP
+-  {(EcuM_DriverInitFncType)SomeIp_Init, NULL},
++  {(EcuM_DriverInitFncType)SomeIp_Init, NULL, "SomeIp"},
+ #endif
+ #ifdef USE_UDPNM
+-  {(EcuM_DriverInitFncType)UdpNm_Init, NULL},
++  {(EcuM_DriverInitFncType)UdpNm_Init, NULL, "UdpNm"},
+ #endif
+ #ifdef USE_CSM
+-  {(EcuM_DriverInitFncType)Csm_Init, NULL},
++  {(EcuM_DriverInitFncType)Csm_Init, NULL, "Csm"},
+ #endif
+ #ifdef USE_SECOC
+-  {(EcuM_DriverInitFncType)SecOC_Init, NULL},
++  {(EcuM_DriverInitFncType)SecOC_Init, NULL, "SecOC"},
+ #endif
+ #ifdef USE_E2E
+-  {(EcuM_DriverInitFncType)E2E_Init, NULL},
++  {(EcuM_DriverInitFncType)E2E_Init, NULL, "E2E"},
+ #endif
+ #ifdef USE_TLS
+-  {(EcuM_DriverInitFncType)TLS_Init, NULL},
++  {(EcuM_DriverInitFncType)TLS_Init, NULL, "TLS"},
+ #endif
+ #ifdef USE_MIRROR
+-  {(EcuM_DriverInitFncType)Mirror_Init, NULL},
++  {(EcuM_DriverInitFncType)Mirror_Init, NULL, "Mirror"},
+ #endif
+   {Dummy_Init, NULL},
+ };
+diff --git a/tools/generator/PduR.py b/tools/generator/PduR.py
+index fdc9eb9..9a58a2b 100644
+--- a/tools/generator/PduR.py
++++ b/tools/generator/PduR.py
+@@ -11,7 +11,7 @@ from . import MemCluster as MC
+ 
+ __all__ = ["Gen"]
+ 
+-HIGH_MODULES = ["Dcm"]
++HIGH_MODULES = ["Dcm", "Reverse"]
+ TP_MODULES = ["DoIP", "CanTp", "LinTp", "J1939Tp"]
+ LOW_MODULES = TP_MODULES + ["CanIf"]
+ 
+@@ -115,6 +115,10 @@ def Gen_PduR(cfg, dir):
+         C.write("  Dcm_CopyTxData,\n")
+         C.write("  Dcm_TpTxConfirmation,\n")
+         C.write("};\n\n")
++    if "Reverse" in modules:
++        C.write("const PduR_ApiType PduR_ReverseApi = {\n")
++        C.write("  Reverse_StartOfReception, Reverse_CopyRxData, Reverse_TpRxIndication,\n")
++        C.write("  NULL, NULL, Reverse_CopyTxData, Reverse_TpTxConfirmation,\n};\n")
+     if "Com" in modules:
+         C.write("const PduR_ApiType PduR_ComApi = {\n")
+         C.write("  Com_StartOfReception,\n")

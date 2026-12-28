@@ -1,0 +1,82 @@
+{
+  "Class": "Dcm",
+  "MainFunctionPeriod": 10,
+  "Timings": {
+    "S3Server": 5000,
+    "P2ServerMax": 50,
+    "P2StarServerMax": 5000
+  },
+  "Buffer": {
+    "Rx": 576,
+    "Tx": 576
+  },
+  "Channels": [
+    {
+      "Name": "P2P"
+    },
+    {
+      "Name": "P2A"
+    }
+  ],
+  "Sessions": [
+    {
+      "Name": "Default",
+      "Id": "0x01"
+    },
+    {
+      "Name": "Program",
+      "Id": "0x02"
+    },
+    {
+      "Name": "Extended",
+      "Id": "0x03"
+    }
+  ],
+  "Securities": [],
+  "Services": [
+    {
+      "Name": "Session Control",
+      "Id": "0x10",
+      "Access": ["physical", "functional"],
+      "API": "Uds_GetSessionChangePermission"
+    },
+    {
+      "Name": "Read DID",
+      "Id": "0x22",
+      "DIDs": [
+        { "Name": "SoftwareVersion", "Id": "0xF189", "Size": 8, "API": "Uds_ReadSoftwareVersion" },
+        { "Name": "SerialNumber", "Id": "0xF18C", "Size": 16, "API": "Uds_ReadSerialNumber" }
+      ]
+    },
+    {
+      "Name": "Write DID",
+      "Id": "0x2E",
+      "DIDs": [
+        { "Name": "SerialNumber", "Id": "0xF18C", "Size": 16, "API": "Uds_WriteSerialNumber", "Sessions": ["Extended"] }
+      ]
+    },
+    {
+      "Name": "Request Upload",
+      "Id": "0x35",
+      "Sessions": ["Program", "Extended"],
+      "API": "Uds_RequestUpload"
+    },
+    {
+      "Name": "Transfer Data",
+      "Id": "0x36",
+      "Sessions": ["Program", "Extended"],
+      "API": { "Write": "NULL", "Read": "Uds_UploadRead" }
+    },
+    {
+      "Name": "Request Transfer Exit",
+      "Id": "0x37",
+      "Sessions": ["Program", "Extended"],
+      "API": "Uds_RequestTransferExit"
+    },
+    {
+      "Name": "Tester Present",
+      "Id": "0x3E",
+      "Access": ["physical", "functional"]
+    }
+  ]
+}
